@@ -1,0 +1,50 @@
+# Local settings (paths, user, time zone, static address) go in docker-compose.override.yml, which git ignores.
+name: uploadarr
+networks:
+  proxy-net:
+    name: proxy-net
+    external: true
+services:
+  uploadarr:
+    image: uploadarr:local
+    container_name: uploadarr
+    hostname: uploadarr
+    user: "1000:1000"
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    build:
+      context: ./build
+      dockerfile: Dockerfile
+    cap_drop:
+      - ALL
+    env_file:
+      - uploadarr.env
+    environment:
+      TZ: UTC
+      STAGING_DIR: /media/Uploads_Staging
+      SHOWS_DIR: /media/Uploads_Shows   # own roots: Sonarr/Radarr/Lidarr never see these
+      MOVIES_DIR: /media/Uploads_Movies
+      VIDEOS_DIR: /media/Uploads_Videos
+      MUSIC_DIR: /media/Uploads_Music
+      BOOKS_DIR: /media/Uploads_Books
+      AUDIOBOOKS_DIR: /media/Uploads_Audiobooks
+      DB_PATH: /data/uploadarr.sqlite3
+    volumes:
+      # One mount on purpose: link() returns EXDEV across separate bind mounts,
+      # even on the same filesystem, so staging and the libraries cannot be split.
+      - type: bind
+        source: ./media
+        target: /media
+      - type: bind
+        source: ./data
+        target: /data
+    tmpfs:
+      - /tmp
+    networks:
+      - proxy-net
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: "268435456" # 256MiB

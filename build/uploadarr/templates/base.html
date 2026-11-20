@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}Uploadarr{% endblock %}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+  <script src="{{ url_for('static', filename='htmx.min.js') }}" defer></script>
+  <script src="{{ url_for('static', filename='combobox.js') }}" defer></script>
+</head>
+<body>
+  <header>
+    <strong>Uploadarr</strong>
+    <nav><a href="{{ url_for('queue') }}">Queue</a> <a href="{{ url_for('filed') }}">Filed</a></nav>
+  </header>
+  {% if dry_run %}<p class="banner">Dry-run mode: previews work, but nothing is written to disk.</p>{% endif %}
+  <main>{% block content %}{% endblock %}</main>
+</body>
+</html>

@@ -1,0 +1,7 @@
+__pycache__/
+.pytest_cache/
+data/
+media/
+docker-compose.override.yml
+uploadarr.env
+*.bak
