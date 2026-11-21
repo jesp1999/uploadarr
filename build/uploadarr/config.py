@@ -33,7 +33,7 @@ class Config:
     admin_group: str = "admins"
     trusted_group: str = "trusted"
     max_zip_entries: int = 500
-    max_zip_unpacked_bytes: int = 4 * GIB
+    max_zip_unpacked_bytes: int = 10 * GIB
     max_upload_bytes: int = 20 * GIB
     min_free_bytes: int = 100 * GIB
     discord_webhook_url: str = ""  # new-upload alerts and the stale-queue ping
@@ -69,7 +69,7 @@ class Config:
             admin_group=env.get("ADMIN_GROUP", "admins"),
             trusted_group=env.get("TRUSTED_GROUP", "trusted"),
             max_zip_entries=int(env.get("MAX_ZIP_ENTRIES", 500)),
-            max_zip_unpacked_bytes=int(env.get("MAX_ZIP_UNPACKED_BYTES", 4 * GIB)),
+            max_zip_unpacked_bytes=int(env.get("MAX_ZIP_UNPACKED_BYTES", 10 * GIB)),
             max_upload_bytes=int(env.get("MAX_UPLOAD_BYTES", 20 * GIB)),
             min_free_bytes=int(env.get("MIN_FREE_BYTES", 100 * GIB)),
             discord_webhook_url=env.get("DISCORD_WEBHOOK_URL", ""),

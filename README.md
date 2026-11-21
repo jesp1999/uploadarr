@@ -128,7 +128,7 @@ Create `uploadarr.env` beside the Compose file with mode 640. Do not quote value
 | `DISCORD_ADDED_WEBHOOK_URL` | empty | Seerr-style alert when an upload is filed. Use a different webhook; it never falls back to the one above |
 | `QUEUE_PING_DAYS` | `7` | Age that triggers the stale-queue ping, sent at most once every 24 hours |
 | `ADMIN_GROUP`, `USER_GROUP`, `TRUSTED_GROUP` | `admins`, `users`, `trusted` | Authelia group names; `trusted` (plus `users`) may upload zips, admins always may |
-| `MAX_ZIP_ENTRIES`, `MAX_ZIP_UNPACKED_BYTES` | 500, 4 GiB | Zip limits |
+| `MAX_ZIP_ENTRIES`, `MAX_ZIP_UNPACKED_BYTES` | 500, 10 GiB | Zip limits |
 | `AUTH_DISABLED`, `DEV_USER` | off, `dev` | Development only: everyone is an admin |
 | `STAGING_DIR`, `SHOWS_DIR`, `MOVIES_DIR`, `VIDEOS_DIR`, `MUSIC_DIR`, `BOOKS_DIR`, `AUDIOBOOKS_DIR`, `DB_PATH` | see compose | Paths (set in Compose, not the env file) |
 

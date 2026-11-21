@@ -37,7 +37,7 @@ def test_connect_creates_schema(tmp_path):
 
 def test_zip_defaults_and_overrides():
     cfg = Config.from_env({})
-    assert (cfg.trusted_group, cfg.max_zip_entries, cfg.max_zip_unpacked_bytes) == ("trusted", 500, 4 * 2**30)
+    assert (cfg.trusted_group, cfg.max_zip_entries, cfg.max_zip_unpacked_bytes) == ("trusted", 500, 10 * 2**30)
     cfg = Config.from_env({"TRUSTED_GROUP": "uploaders", "MAX_ZIP_ENTRIES": "9", "MAX_ZIP_UNPACKED_BYTES": "1000"})
     assert (cfg.trusted_group, cfg.max_zip_entries, cfg.max_zip_unpacked_bytes) == ("uploaders", 9, 1000)
 
