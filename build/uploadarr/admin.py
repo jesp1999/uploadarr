@@ -151,23 +151,29 @@ def register(app: Flask, cfg: Config) -> None:
     def file_item(item_id: str):
         return run_plan(queued_item(item_id), True)
 
+    def reject_error(message: str):
+        """htmx does not swap 4xx responses, so a refusal is a 200 whose fragment lands in the card's result box."""
+        return render_template("_plan.html", plan=None, errors=[message], applied=False, requested=False,
+                               dry_run=cfg.dry_run, what="rejected")
+
     @app.post("/item/<item_id>/reject")
     def reject_item(item_id: str):
         item = queued_item(item_id)
         reason = (request.form.get("reason") or "").strip()
         if not reason:
-            return render_template("_plan.html", plan=None, errors=["Give a reason; the uploader will see it."],
-                                   applied=False, requested=False, dry_run=cfg.dry_run), 422
+            return reject_error("Give a reason; the uploader will see it.")
         if cfg.dry_run:
-            return render_template("_plan.html", plan=None, errors=["Dry-run mode is on, so nothing was rejected."],
-                                   applied=False, requested=False, dry_run=True), 409
+            return reject_error("Dry-run mode is on, so nothing was rejected. Set DRY_RUN=0 to allow rejecting.")
         try:
             with write_lock:
                 reject(cfg, db(), item.item_id, reason)
         except UploadRejected as exc:
-            return render_template("_plan.html", plan=None, errors=[str(exc)], applied=False,
-                                   requested=False, dry_run=cfg.dry_run), exc.status
-        return '<div class="filed-notice" role="status">Rejected and deleted.</div>'
+            return reject_error(str(exc))
+        response = make_response('<div class="filed-notice" role="status">Rejected and deleted. '
+                                 'The uploader can see your reason under My uploads.</div>')
+        response.headers["HX-Retarget"] = f"#card-{item.item_id}"
+        response.headers["HX-Reswap"] = "outerHTML"
+        return response
 
     def filed_rows():
         return db().execute(

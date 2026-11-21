@@ -1,6 +1,6 @@
 {% if errors %}
 <div class="error" role="alert">
-  <strong>Nothing was filed.</strong>
+  <strong>Nothing was {{ what|default('filed') }}.</strong>
   <ul>{% for error in errors %}<li>{{ error }}</li>{% endfor %}</ul>
 </div>
 {% endif %}

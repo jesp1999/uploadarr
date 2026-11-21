@@ -77,10 +77,33 @@ def test_file_then_undo(secured, tmp_path):
 def test_reject_needs_reason_and_tells_uploader(secured, tmp_path):
     client = create_app(secured).test_client()
     iid = put(client, USER, "x.mp4", make_video(tmp_path / "x.mp4").read_bytes())
-    assert client.post(f"/item/{iid}/reject", headers=ADMIN, data={"reason": ""}).status_code == 422
-    assert client.post(f"/item/{iid}/reject", headers=ADMIN, data={"reason": "duplicate"}).status_code == 200
+    empty = client.post(f"/item/{iid}/reject", headers=ADMIN, data={"reason": ""})
+    assert empty.status_code == 200 and b"Give a reason" in empty.data and b"Nothing was rejected" in empty.data
+    assert get_item(connect(secured.db_path), iid).state == "queued"
+    done = client.post(f"/item/{iid}/reject", headers=ADMIN, data={"reason": "duplicate"})
+    assert done.status_code == 200 and done.headers["HX-Retarget"] == f"#card-{iid}"
+    assert done.headers["HX-Reswap"] == "outerHTML" and b"Rejected and deleted" in done.data
     assert "duplicate" in client.get("/mine", headers=USER).get_data(as_text=True)
     assert get_item(connect(secured.db_path), iid).state == "rejected"
+
+
+def test_reject_in_dry_run_says_why_instead_of_failing_silently(secured, tmp_path):
+    dry = Config(**{**secured.__dict__, "dry_run": True})
+    client = create_app(dry).test_client()
+    iid = put(client, USER, "x.mp4", make_video(tmp_path / "x.mp4").read_bytes())
+    resp = client.post(f"/item/{iid}/reject", headers=ADMIN, data={"reason": "no"})
+    assert resp.status_code == 200 and b"Dry-run mode is on" in resp.data and b"DRY_RUN=0" in resp.data
+    assert "HX-Retarget" not in resp.headers  # the message goes in the card's result box; the card stays
+    assert get_item(connect(dry.db_path), iid).state == "queued"
+
+
+def test_reject_button_targets_the_result_box_so_refusals_are_visible(secured, tmp_path):
+    client = create_app(secured).test_client()
+    iid = put(client, USER, "x.mp4", make_video(tmp_path / "x.mp4").read_bytes())
+    page = client.get("/queue", headers=ADMIN).get_data(as_text=True)
+    assert f'hx-post="/item/{iid}/reject"' in page
+    reject_button = page[page.index(f'hx-post="/item/{iid}/reject"'):][:300]
+    assert f'hx-target="#result-{iid}"' in reject_button and "outerHTML" not in reject_button
 
 
 @pytest.mark.parametrize("method,path", [

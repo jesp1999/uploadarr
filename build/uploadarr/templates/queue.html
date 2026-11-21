@@ -33,7 +33,7 @@
       <details><summary>Reject</summary>
         <label>Reason shown to {{ item.uploader }} <input name="reason" placeholder="e.g. wrong quality, duplicate"></label>
         <button type="button" hx-post="{{ url_for('reject_item', item_id=item.item_id) }}" hx-include="closest form"
-          hx-target="#card-{{ item.item_id }}" hx-swap="outerHTML" hx-confirm="Reject and delete this upload?">Reject upload</button>
+          hx-target="#result-{{ item.item_id }}" hx-confirm="Reject and delete this upload?">Reject upload</button>
       </details>
     </form>
   </div>
