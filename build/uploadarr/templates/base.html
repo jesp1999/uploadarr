@@ -11,9 +11,17 @@
 <body>
   <header>
     <strong>Uploadarr</strong>
-    <nav><a href="{{ url_for('queue') }}">Queue</a> <a href="{{ url_for('filed') }}">Filed</a></nav>
+    <nav>
+      <a href="{{ url_for('upload_page') }}">Upload</a>
+      <a href="{{ url_for('mine') }}">My uploads</a>
+      {% if identity and identity.is_admin %}
+      <a href="{{ url_for('queue') }}">Queue</a>
+      <a href="{{ url_for('filed') }}">Filed</a>
+      {% endif %}
+    </nav>
+    {% if identity %}<span class="tag">{{ identity.user }}</span>{% endif %}
   </header>
-  {% if dry_run %}<p class="banner">Dry-run mode: previews work, but nothing is written to disk.</p>{% endif %}
+  {% if dry_run and identity and identity.is_admin %}<p class="banner">Dry-run mode: previews work, but nothing is written to disk.</p>{% endif %}
   <main>{% block content %}{% endblock %}</main>
 </body>
 </html>

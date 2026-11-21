@@ -31,8 +31,14 @@ class Config:
     trusted_proxies: tuple[str, ...] = ()
     user_group: str = "users"
     admin_group: str = "admins"
+    trusted_group: str = "trusted"
+    max_zip_entries: int = 500
+    max_zip_unpacked_bytes: int = 4 * GIB
     max_upload_bytes: int = 20 * GIB
     min_free_bytes: int = 100 * GIB
+    discord_webhook_url: str = ""  # new-upload alerts and the stale-queue ping
+    discord_added_webhook_url: str = ""  # "filed" alerts; never falls back to the other webhook
+    queue_ping_days: int = 7
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> "Config":
@@ -57,6 +63,12 @@ class Config:
             trusted_proxies=proxies,
             user_group=env.get("USER_GROUP", "users"),
             admin_group=env.get("ADMIN_GROUP", "admins"),
+            trusted_group=env.get("TRUSTED_GROUP", "trusted"),
+            max_zip_entries=int(env.get("MAX_ZIP_ENTRIES", 500)),
+            max_zip_unpacked_bytes=int(env.get("MAX_ZIP_UNPACKED_BYTES", 4 * GIB)),
             max_upload_bytes=int(env.get("MAX_UPLOAD_BYTES", 20 * GIB)),
             min_free_bytes=int(env.get("MIN_FREE_BYTES", 100 * GIB)),
+            discord_webhook_url=env.get("DISCORD_WEBHOOK_URL", ""),
+            discord_added_webhook_url=env.get("DISCORD_ADDED_WEBHOOK_URL", ""),
+            queue_ping_days=int(env.get("QUEUE_PING_DAYS", "7")),
         )

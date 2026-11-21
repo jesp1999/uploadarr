@@ -49,3 +49,12 @@ def make_audio(path: Path, seconds: int = 2, tags: dict | None = None) -> Path:
 @pytest.fixture
 def video(tmp_path):
     return make_video(tmp_path / "sample.mp4")
+
+
+def queue_upload(cfg, conn, path: Path, user: str = "alice", name: str | None = None):
+    """Run a real file through ingestion and return its QueueItem."""
+    import io
+
+    from uploadarr.media import ingest
+    data = Path(path).read_bytes()
+    return ingest(cfg, conn, user, name or Path(path).name, io.BytesIO(data), len(data))

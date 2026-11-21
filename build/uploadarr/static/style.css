@@ -68,3 +68,5 @@ form.inline { display: flex; flex-wrap: wrap; gap: 4px; }
 @media (max-width: 640px) { .card { grid-template-columns: minmax(0, 1fr); } }
 .hint { display: block; margin-top: 2px; font-weight: 400; font-size: .8rem; color: var(--muted); }
 button.link { padding: 0; border: 0; background: none; color: var(--accent); text-decoration: underline; font: inherit; cursor: pointer; }
+
+fieldset.types label.disabled { color: var(--muted); opacity: .5; cursor: not-allowed; }

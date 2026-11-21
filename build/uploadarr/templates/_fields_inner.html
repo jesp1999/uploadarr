@@ -1,50 +1,86 @@
 {% set item = ctx.item %}
-{% set vid = item.video_id %}
-{% if ctx.kind == "show" %}
-<label>Episode title <input name="title" value="{{ item.title }}" required></label>
+{% set iid = item.item_id %}
+{% set s = item.suggestion %}
+{% if ctx.kind == "album" %}
+{% set a = ctx.album %}
+<div class="row">
+  <label class="grow">Album artist
+    <input name="artist" value="{{ a.album_artist }}" required autocomplete="off"
+      data-combo="artists-{{ iid }}" data-new-label="new artist"></label>
+  <label class="grow">Album <input name="album" value="{{ a.album }}" required></label>
+</div>
+<template id="artists-{{ iid }}">{% for artist in ctx.artists %}<option>{{ artist }}</option>{% endfor %}</template>
+<div class="row">
+  <label>Year <input name="year" type="number" min="1800" max="2999" value="{{ a.year or '' }}" placeholder="optional"></label>
+  <label>Medium format, used for multi-disc albums <input name="medium" value="{{ a.medium }}"></label>
+</div>
+<input type="hidden" name="track_count" value="{{ a.tracks|length }}">
+<div class="table-wrap"><table>
+  <thead><tr><th>Disc</th><th>Track</th><th>Title</th><th>Track artist</th><th>File</th></tr></thead>
+  <tbody>
+  {% for t in a.tracks %}{% set i = loop.index0 %}
+  <tr>
+    <td><input type="hidden" name="rel-{{ i }}" value="{{ t.rel }}">
+      <input class="num" name="disc-{{ i }}" type="number" min="1" value="{{ t.disc or '' }}" aria-label="Disc"></td>
+    <td><input class="num" name="track-{{ i }}" type="number" min="1" value="{{ t.track or '' }}" required aria-label="Track number"></td>
+    <td><input name="title-{{ i }}" value="{{ t.title }}" required aria-label="Title"></td>
+    <td><input name="tartist-{{ i }}" value="{{ t.artist }}" placeholder="same as album artist" aria-label="Track artist"></td>
+    <td><code>{{ t.rel }}</code> <span class="tag">{{ t.quality }}</span></td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table></div>
+{% if a.skipped %}<span class="hint">Not imported (only audio and images are): {{ a.skipped|join(", ") }}</span>{% endif %}
+<span class="hint">Tracks are copied with these tags written, named <code>Artist - Album - NN - Title Quality</code> in an
+  <code>Album (Year)</code> folder. {% if a.embedded_art %}The cover comes from the tags.{% elif not a.art %}No cover was found.{% endif %}</span>
+{% elif ctx.kind == "show" %}
+<label>Episode title <input name="title" value="{{ ctx.title }}" required></label>
 <label>Show
   <input name="show" value="{{ ctx.show }}" required autocomplete="off"
-    data-combo="shows-{{ vid }}" data-new-label="new show"
-    hx-get="{{ url_for('episode_field', video_id=vid) }}" hx-trigger="change" hx-include="closest form"
-    hx-target="#episode-{{ vid }}" hx-swap="outerHTML">
+    data-combo="shows-{{ iid }}" data-new-label="new show"
+    hx-get="{{ url_for('episode_field', item_id=iid) }}" hx-trigger="change" hx-include="closest form"
+    hx-target="#episode-{{ iid }}" hx-swap="outerHTML">
 </label>
-<template id="shows-{{ vid }}">{% for show in ctx.shows %}<option>{{ show }}</option>{% endfor %}</template>
+<template id="shows-{{ iid }}">{% for show in ctx.shows %}<option>{{ show }}</option>{% endfor %}</template>
 <div class="row">
-  <label>Season <input name="season" type="number" min="0" value="1" required
-    hx-get="{{ url_for('episode_field', video_id=vid) }}" hx-trigger="change" hx-include="closest form"
-    hx-target="#episode-{{ vid }}" hx-swap="outerHTML"></label>
+  <label>Season <input name="season" type="number" min="0" value="{{ ctx.season }}" required
+    hx-get="{{ url_for('episode_field', item_id=iid) }}" hx-trigger="change" hx-include="closest form"
+    hx-target="#episode-{{ iid }}" hx-swap="outerHTML"></label>
   {% with next_episode = ctx.next_episode, new_show = ctx.new_show, show_year = ctx.show_year %}{% include "_episode.html" %}{% endwith %}
 </div>
-<label>Show description, used for a new show <textarea name="show_plot" rows="2" placeholder="Defaults to this video's description"></textarea></label>
+<label>Show description, used for a new show <textarea name="show_plot" rows="2"></textarea></label>
 {% elif ctx.kind == "movie" %}
-<label>Title <input name="title" value="{{ ctx.movie_title }}" required>
-  {% if ctx.movie_title != item.title %}<span class="hint">Shortened from the YouTube title.
-    <button type="button" class="link" onclick="this.closest('label').querySelector('input').value = {{ item.title|tojson|forceescape }}">Use the full title</button></span>{% endif %}
-</label>
-<label>Year <input name="year" type="number" min="1800" max="2999" value="{{ item.year or '' }}" required></label>
+<label>Title <input name="title" value="{{ ctx.title }}" required></label>
+<label>Year <input name="year" type="number" min="1800" max="2999" value="{{ ctx.year or '' }}" required
+  placeholder="no year found in the file"></label>
 {% elif ctx.kind == "music" %}
 <label>Artist
-  <input name="artist" value="{{ ctx.music_artist }}" required autocomplete="off"
-    data-combo="artists-{{ vid }}" data-new-label="new artist">
+  <input name="artist" value="{{ ctx.artist }}" required autocomplete="off"
+    data-combo="artists-{{ iid }}" data-new-label="new artist">
 </label>
-<template id="artists-{{ vid }}">{% for artist in ctx.artists %}<option>{{ artist }}</option>{% endfor %}</template>
-<label>Album <input name="album" value="{{ ctx.music_album }}" required></label>
-<label>Title <input name="title" value="{{ ctx.music_title }}" required>
-  {% if ctx.music_title != item.title %}<span class="hint">Cleaned from the YouTube title.
-    <button type="button" class="link" onclick="this.closest('label').querySelector('input').value = {{ item.title|tojson|forceescape }}">Use the full title</button></span>{% endif %}
-</label>
+<template id="artists-{{ iid }}">{% for artist in ctx.artists %}<option>{{ artist }}</option>{% endfor %}</template>
+<label>Album <input name="album" value="{{ ctx.album }}" required></label>
+<label>Title <input name="title" value="{{ ctx.title }}" required></label>
 <div class="row">
-  <label>Track <input name="track" type="number" min="1" placeholder="optional"></label>
-  <label>Year <input name="year" type="number" min="1800" max="2999" value="{{ ctx.music_year or '' }}" placeholder="optional"></label>
+  <label>Track <input name="track" type="number" min="1" value="{{ ctx.track or '' }}" placeholder="optional"></label>
+  <label>Year <input name="year" type="number" min="1800" max="2999" value="{{ ctx.year or '' }}" placeholder="optional"></label>
 </div>
-<span class="hint">Saves the audio only, copied from the video without re-encoding. Youtarr's copy of the video is not touched.</span>
+<span class="hint">The file is copied with these tags written; the audio is not re-encoded.</span>
+{% elif ctx.kind in ("audiobook", "book") %}
+<label>Author
+  <input name="author" value="{{ ctx.author }}" required autocomplete="off"
+    data-combo="authors-{{ iid }}" data-new-label="new author">
+</label>
+<template id="authors-{{ iid }}">{% for author in ctx.authors %}<option>{{ author }}</option>{% endfor %}</template>
+<label>Title <input name="title" value="{{ ctx.title }}" required></label>
+<label>Year <input name="year" type="number" min="1800" max="2999" value="{{ ctx.year or '' }}" placeholder="optional"></label>
 {% else %}
 <label>Folder
   <span class="path-field"><span class="prefix">{{ ctx.videos_prefix }}/</span>
-  <input name="folder" value="{{ ctx.folder }}" autocomplete="off" placeholder="leave blank for the top level"
-    data-combo="folders-{{ vid }}" data-new-label="new folder"></span>
+  <input name="folder" value="" autocomplete="off" placeholder="leave blank for the top level"
+    data-combo="folders-{{ iid }}" data-new-label="new folder"></span>
 </label>
-<template id="folders-{{ vid }}">{% for folder in ctx.folders %}<option>{{ folder }}</option>{% endfor %}</template>
-<label>Name in the Videos library <input name="name" value="{{ item.title }}" required></label>
-<input type="hidden" name="title" value="{{ item.title }}">
+<template id="folders-{{ iid }}">{% for folder in ctx.folders %}<option>{{ folder }}</option>{% endfor %}</template>
+<label>Name in the Videos library <input name="name" value="{{ ctx.title }}" required></label>
+<input type="hidden" name="title" value="{{ ctx.title }}">
 {% endif %}

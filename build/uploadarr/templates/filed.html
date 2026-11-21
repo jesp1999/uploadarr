@@ -5,7 +5,7 @@
 {% if error %}<div class="error" role="alert">{{ error }}</div>{% endif %}
 {% if kept %}<div class="error" role="alert"><strong>Undone, but these files were left in place:</strong>
   <ul>{% for path in kept %}<li><code>{{ path }}</code></li>{% endfor %}</ul></div>{% endif %}
-<p>Undo removes the library copy and returns the video to the queue. Youtarr's copy is never touched.</p>
+<p>Undo removes the library copy and returns the upload to the queue, restored to staging.</p>
 <div class="table-wrap">
   <table>
     <thead><tr><th>Type</th><th>Library path</th><th>Filed</th><th>Actions</th></tr></thead>
@@ -16,7 +16,7 @@
         <td><code>{{ row.dest_path }}</code></td>
         <td>{{ row.filed_at[:10] }}</td>
         <td>
-          <form method="post" action="{{ url_for('undo', video_id=row.video_id) }}" class="inline">
+          <form method="post" action="{{ url_for('undo', item_id=row.item_id) }}" class="inline">
             <button>Undo</button>
             <button name="then" value="reclassify">Reclassify</button>
           </form>

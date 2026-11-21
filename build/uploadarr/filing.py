@@ -1,10 +1,12 @@
-"""Plan, apply and undo filings.
+"""Plan, apply and undo filings of uploaded files into the Uploads_* libraries.
 
 Rules enforced here:
-- Video and sidecar files are hardlinked. Nothing in the queue is moved, changed or deleted.
+- Files are hardlinked into the library first; the staged copy is removed only after the database
+  commit, so a failed batch leaves the upload exactly where it was.
 - Existing destination files are never overwritten.
 - Source and target must be on one filesystem and reachable through one mount.
 - A batch applies fully or not at all.
+- Undo links the file back into staging before it removes anything from the library.
 """
 from __future__ import annotations
 
@@ -13,6 +15,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import unicodedata
@@ -29,7 +32,19 @@ UNSAFE = str.maketrans({":": " -", "/": "-", "\\": "-", "*": "", "?": "", '"': "
 EPISODE_RE = re.compile(r"S(\d{1,4})E(\d{1,4})", re.I)
 YEAR_SUFFIX = re.compile(r"\s*\(\d{4}\).*$")
 MAX_NAME_BYTES = 150
+MAX_FILENAME_BYTES = 240
 XML_ILLEGAL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f￾￿]")
+TYPES = ("show", "movie", "video", "music", "audiobook", "book")
+FFMPEG_TIMEOUT = 600
+TYPE_LABELS = {"show": "a show episode", "movie": "a movie", "video": "a video", "music": "music",
+               "audiobook": "an audiobook", "book": "a book"}
+# What each kind of upload (set by its extension and probe) may be filed as.
+ALLOWED_TYPES = {"video": ("show", "movie", "video"), "audio": ("music", "audiobook"), "book": ("book",),
+                 "album": ("music",)}
+
+
+def allowed_types(kind: str) -> tuple[str, ...]:
+    return ALLOWED_TYPES.get(kind, ())
 
 
 class FilingError(Exception):
@@ -48,68 +63,56 @@ def safe_name(raw: str) -> str:
     return text
 
 
-QUOTED = re.compile(r'[“"]([^”"]+)[”"]')
-# Where a YouTube title's marketing tail starts: " - ", "|", "(" or "[". A bare "-" stays,
-# so "X-Men" and "Award-Winning" survive.
-TITLE_TAIL = re.compile(r"\s[-–—]\s|[|(\[]")
-
-
-def suggest_movie_title(raw: str) -> str:
-    """'Horror Short Film "Odd Girl" | ALTER' -> 'Odd Girl'; 'THE COOK | Award-Winning...' -> 'THE COOK'.
-
-    Based on youtarr_to_movies.sh's clean_title. Falls back to the full title when cleaning
-    would leave nothing useful.
-    """
-    text = unicodedata.normalize("NFKC", raw or "")  # full-width ｜ and ： become | and :
-    quoted = QUOTED.search(text)
-    if quoted:
-        base = quoted.group(1)
-    else:
-        cut = TITLE_TAIL.search(text)
-        base = text[:cut.start()] if cut else text
-    base = re.sub(r"\s+", " ", base).strip(" -:,")
-    return base if len(base) >= 2 else (raw or "").strip()
-
-
-def _xml(root_tag: str, fields: list[tuple[str, object]], video_id: str | None) -> bytes:
+def _xml(root_tag: str, fields: list[tuple[str, object]]) -> bytes:
     root = ET.Element(root_tag)
     for tag, value in fields:
         if value not in (None, ""):
             ET.SubElement(root, tag).text = XML_ILLEGAL.sub("", str(value))
-    if video_id:
-        unique = ET.SubElement(root, "uniqueid", type="youtube", default="true")
-        unique.text = video_id
-    # Stop Jellyfin filling gaps from TMDB/TVDB: short films share titles with real releases.
+    # Stop Jellyfin filling gaps from TMDB/TVDB: it would attach another title's plot and director.
     ET.SubElement(root, "lockdata").text = "true"
     ET.indent(root)
     return ET.tostring(root, encoding="utf-8", xml_declaration=True) + b"\n"
 
 
 @dataclass
-class Classification:
-    type: str  # show | movie | video | music
+class TrackEdit:
+    """What the admin confirmed for one track of an album."""
+    rel: str
+    disc: int | None
+    track: int | None
     title: str
+    artist: str | None = None
+
+
+@dataclass
+class Classification:
+    type: str  # one of TYPES
+    title: str = ""
     year: int | None = None
     show: str | None = None
     season: int = 1
     episode: int | None = None
     show_plot: str | None = None
-    show_year: int | None = None  # new shows only; defaults to the earliest upload year
+    show_year: int | None = None  # new shows only
     name: str | None = None  # video only
-    folder: str | None = None  # video only: subfolder path under the Videos subdir, "/"-separated
+    folder: str | None = None  # video only: subfolder path under the Videos root, "/"-separated
     artist: str | None = None  # music only
     album: str | None = None  # music only
-    track: int | None = None  # music only: optional track number
+    track: int | None = None  # music only
+    author: str | None = None  # book and audiobook
+    plot: str | None = None
+    medium: str | None = None  # album only: CD, Vinyl, Digital Media
+    tracks: list[TrackEdit] = field(default_factory=list)  # album only
 
 
 @dataclass
 class Op:
-    kind: str  # link | write | extract
+    kind: str  # link | write | retag
     dst: Path
     role: str
     src: Path | None = None
     data: bytes | None = None
-    tags: dict[str, object] | None = None  # extract only: audio tags to write
+    tags: dict[str, object] | None = None  # retag only
 
 
 @dataclass
@@ -135,7 +138,7 @@ class Entry:
     show: ShowContext | None = None
     season: int | None = None
     episode: int | None = None
-    manifest: dict = field(default_factory=lambda: {"files": [], "dirs": []})
+    manifest: dict = field(default_factory=lambda: {"files": [], "dirs": [], "restore": []})
 
     @property
     def display(self) -> str:
@@ -189,7 +192,7 @@ def _used_episodes(conn: sqlite3.Connection, ctx: ShowContext, season: int) -> s
 
 
 def next_episode(cfg: Config, conn: sqlite3.Connection, show: str, season: int = 1) -> int:
-    """Default episode number for the per-video form."""
+    """Default episode number for the form."""
     try:
         ctx = _resolve_show(cfg, conn, show, None)
     except FilingError:
@@ -198,18 +201,12 @@ def next_episode(cfg: Config, conn: sqlite3.Connection, show: str, season: int =
 
 
 def existing_shows(cfg: Config, conn: sqlite3.Connection) -> list[str]:
-    # Folder names (with the year), not bare show names: listing both made every show appear twice.
     names = {row["folder"] for row in conn.execute("SELECT folder FROM shows")}
     try:
         names |= {child.name for child in cfg.shows_dir.iterdir() if child.is_dir()}
     except OSError:
         pass
     return sorted(names, key=str.casefold)
-
-
-def videos_base(cfg: Config) -> Path:
-    """Where Video filings start, e.g. Videos_TO/YouTube."""
-    return cfg.videos_dir.joinpath(*_subpath_parts(cfg.videos_subdir))
 
 
 def _subpath_parts(raw: str | None) -> list[str]:
@@ -225,8 +222,7 @@ def _has_video(directory: Path) -> bool:
 
 
 def video_folders(cfg: Config, max_depth: int = 3) -> list[str]:
-    """Category or author folders under the Videos base, skipping per-video folders."""
-    base = videos_base(cfg)
+    """Category folders under the Videos root, skipping per-video folders."""
     found: list[str] = []
 
     def walk(directory: Path, prefix: str, depth: int) -> None:
@@ -242,7 +238,7 @@ def video_folders(cfg: Config, max_depth: int = 3) -> list[str]:
             if depth < max_depth:
                 walk(child, path + "/", depth + 1)
 
-    walk(base, "", 1)
+    walk(cfg.videos_dir, "", 1)
     return found
 
 
@@ -257,100 +253,60 @@ def _reuse_dir(parent: Path, name: str) -> Path:
 
 def resolve_video_folder(cfg: Config, raw: str | None) -> Path:
     """Map a typed subfolder onto existing folders case-insensitively, so 'vsauce' reuses 'Vsauce'."""
-    current = videos_base(cfg)
+    current = cfg.videos_dir
     for part in _subpath_parts(raw):
         current = _reuse_dir(current, part)
     return current
 
 
-def existing_artists(cfg: Config) -> list[str]:
+def _child_names(root: Path) -> list[str]:
     try:
-        names = [child.name for child in cfg.music_dir.iterdir() if child.is_dir()]
+        names = [child.name for child in root.iterdir() if child.is_dir()]
     except OSError:
         return []
     return sorted(names, key=str.casefold)
 
 
-# "Artist - Title", with any dash. A bare hyphen stays, so "Jay-Z" is not split.
-ARTIST_SPLIT = re.compile(r"\s[-–—]\s")
-TOPIC_SUFFIX = re.compile(r"\s*-\s*Topic$", re.I)
-# Bracketed video-only labels such as "(Official Video)" or "[Lyrics]". Other brackets stay: "(feat. X)".
-TRACK_NOISE = re.compile(
-    r"\s*[(\[]\s*(?:official|lyrics?|lyric video|audio|music video|video|hd|hq|4k|visuali[sz]er)\b[^)\]]*[)\]]",
-    re.I)
+def existing_artists(cfg: Config) -> list[str]:
+    return _child_names(cfg.music_dir)
 
 
-def suggest_music(item: QueueItem) -> dict[str, object]:
-    """Artist, track, album and year to prefill the form, from YouTube's music fields when it has them.
-
-    Falls back to "Artist - Title" in the video title, then to the channel (minus " - Topic").
-    Every value is only a suggestion the user reviews.
-    """
-    title = unicodedata.normalize("NFKC", item.title or "")
-    artist, track = item.music_artist, item.music_track
-    left = right = None
-    parts = ARTIST_SPLIT.split(title, maxsplit=1)
-    if len(parts) == 2 and parts[0].strip() and parts[1].strip():
-        left, right = parts[0].strip(), parts[1].strip()
-    if not artist:
-        artist = left if left else TOPIC_SUFFIX.sub("", item.channel).strip()
-    if not track:
-        # Drop an "Artist - " prefix only when it names the artist; otherwise the dash is part of the title.
-        track = right if left and left.casefold() == artist.casefold() else title
-    track = TRACK_NOISE.sub("", track).strip() or track
-    return {
-        "artist": artist,
-        "title": track,
-        "album": item.music_album or item.playlist or "Singles",
-        "year": item.release_year or item.year,
-    }
-
-
-AUDIO_EXT = {"aac": ".m4a", "alac": ".m4a", "opus": ".opus", "vorbis": ".ogg", "mp3": ".mp3", "flac": ".flac"}
-FFMPEG_TIMEOUT = 600
-
-
-def audio_ext(path: Path) -> str:
-    """File extension for the video's first audio stream, which is copied rather than re-encoded."""
-    try:
-        done = subprocess.run(
-            ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_name",
-             "-of", "csv=p=0", str(path)], capture_output=True, text=True, timeout=30)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise FilingError(f"Cannot run ffprobe to check the audio: {exc}") from exc
-    codec = done.stdout.strip().split(",")[0].lower()
-    if not codec:
-        raise FilingError(f"No audio stream found in {path.name}")
-    if codec not in AUDIO_EXT:
-        raise FilingError(f"Cannot save {codec} audio without re-encoding it: {path.name}")
-    return AUDIO_EXT[codec]
+def existing_authors(cfg: Config, kind: str) -> list[str]:
+    return _child_names(cfg.audiobooks_dir if kind == "audiobook" else cfg.books_dir)
 
 
 def _clean_tag(value: object) -> str:
     return "".join(ch for ch in str(value) if unicodedata.category(ch)[0] != "C").strip()
 
 
-def _extract_audio(op: Op) -> str:
-    """Copy the audio stream into a hidden temp file, then link it into place. Returns its sha256.
+def _retag_audio(op: Op) -> str:
+    """Copy the audio (and cover) into a hidden temp file with the chosen tags, then link it into place.
 
     The link fails if the destination exists, so nothing is ever overwritten, and the file only
-    appears under its real name once it is complete.
+    appears under its real name once it is complete. Returns its sha256.
     """
     tmp = op.dst.with_name(f".{op.dst.stem}.partial{op.dst.suffix}")
-    command = ["ffmpeg", "-nostdin", "-n", "-loglevel", "error", "-i", str(op.src),
-               "-map", "0:a:0", "-vn", "-c:a", "copy", "-map_metadata", "-1"]
+    tags: list[str] = []
     for key, value in (op.tags or {}).items():
         if value not in (None, ""):
-            command += ["-metadata", f"{key}={_clean_tag(value)}"]
-    command.append(str(tmp))
-    try:
+            tags += ["-metadata", f"{key}={_clean_tag(value)}"]
+
+    def run(with_cover: bool) -> subprocess.CompletedProcess:
+        maps = ["-map", "0:a"] + (["-map", "0:v?"] if with_cover else [])
+        command = ["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", str(op.src), *maps,
+                   "-c", "copy", "-map_metadata", "0", *tags, str(tmp)]
         try:
-            done = subprocess.run(command, capture_output=True, text=True, timeout=FFMPEG_TIMEOUT)
+            return subprocess.run(command, capture_output=True, text=True, timeout=FFMPEG_TIMEOUT)
         except subprocess.TimeoutExpired as exc:
             raise FilingError(f"ffmpeg took longer than {FFMPEG_TIMEOUT} s on {op.src.name}") from exc
+
+    try:
+        done = run(True)
+        if done.returncode != 0:  # some containers cannot carry the picture; keep the audio and tags
+            done = run(False)
         if done.returncode != 0:
             detail = (done.stderr.strip().splitlines() or ["no output"])[-1]
-            raise FilingError(f"ffmpeg could not extract the audio from {op.src.name}: {detail}")
+            raise FilingError(f"ffmpeg could not write the tags for {op.src.name}: {detail}")
         digest = hashlib.sha256()
         with open(tmp, "rb") as handle:
             for chunk in iter(lambda: handle.read(1 << 20), b""):
@@ -393,61 +349,8 @@ def _resolve_show(cfg: Config, conn: sqlite3.Connection, raw: str, first_date: s
         return ShowContext(name, matches[0], None, True, None)
     if year is not None and not 1800 <= year <= 2999:
         raise FilingError(f"Show year must be between 1800 and 2999, not {year}")
-    if year is None and first_date:
-        year = int(first_date[:4])
-    # Keep the full premiere date only when it agrees with the chosen year.
-    premiered = first_date if first_date and year and first_date.startswith(str(year)) else None
     folder = f"{name} ({year})" if year else name
-    return ShowContext(name, cfg.shows_dir / folder, premiered, False, None, year=year)
-
-
-# Credits only when the uploader states them; a channel is often a distributor, not the director.
-DIRECTOR_IN_TITLE = re.compile(r"\b(?:directed by|a (?:short )?film by)\s+([^|()\[\]\-–—,]+)", re.I)
-# "Directed by X", "Director: X", "Director and writer - X", "Director / Writer / Editor – X".
-# A role list after "Director" must end in a separator, so "Director of Photography: X" never matches.
-_ROLES = r"(?:writer|editor|producer|screenwriter|creator|animator|cinematographer)"
-DIRECTOR_LINE = re.compile(
-    r"^\s*(?:directed\s+by\s*[:\-–—]?\s*|director(?:\s*(?:/|&|,|and)\s*" + _ROLES + r")*\s*[:\-–—]\s*)(.+?)\s*$",
-    re.I | re.M)
-NAME_END = re.compile(r"\s+[|•·/]\s+|\s{2,}|\s+[-–—]\s+")
-MAX_TAGS = 20
-
-
-def find_director(item: QueueItem) -> str | None:
-    for pattern, text in ((DIRECTOR_IN_TITLE, item.title), (DIRECTOR_LINE, item.plot)):
-        match = pattern.search(text or "")
-        if match:
-            name = NAME_END.split(match.group(1))[0]
-            name = re.sub(r"\s+", " ", name).strip(" .:")
-            if name.isupper():
-                name = name.title()  # "CURRY BARKER" from an all-caps title
-            if 2 <= len(name) <= 60 and not name.startswith("http"):
-                return name
-    return None
-
-
-def youtube_fields(item: QueueItem, title: str | None) -> list[tuple[str, object]]:
-    """NFO fields taken from Youtarr's info.json: the parts YouTube can vouch for."""
-    fields: list[tuple[str, object]] = []
-    if title and title != item.title:
-        fields.append(("originaltitle", item.title))
-    if item.duration:
-        fields.append(("runtime", max(1, round(item.duration / 60))))
-    director = find_director(item)
-    if director:
-        fields.append(("director", director))
-    seen: set[str] = set()
-    for tag in [*item.categories, *item.tags[:MAX_TAGS]]:
-        if tag.casefold() not in seen:
-            seen.add(tag.casefold())
-            fields.append(("tag", tag))
-    return fields
-
-
-def _fanart_op(item: QueueItem, folder: Path) -> list[Op]:
-    if not item.fanart:
-        return []
-    return [Op("link", folder / f"fanart{item.fanart.suffix.lower()}", "fanart", src=item.fanart)]
+    return ShowContext(name, cfg.shows_dir / folder, None, False, None, year=year)
 
 
 def _thumb_op(item: QueueItem, dst: Path) -> list[Op]:
@@ -456,22 +359,15 @@ def _thumb_op(item: QueueItem, dst: Path) -> list[Op]:
     return [Op("link", dst.with_suffix(item.thumb.suffix.lower()), "thumbnail", src=item.thumb)]
 
 
-def _subtitle_ops(item: QueueItem, dest: Path) -> list[Op]:
-    ops = []
-    for sub in item.subtitles:
-        tail = sub.name[len(item.path.stem):]  # e.g. ".en.srt"
-        ops.append(Op("link", dest.with_name(dest.stem + tail), "subtitle", src=sub))
-    return ops
-
-
-def _plan_show(cfg: Config, conn: sqlite3.Connection, plan: Plan, entry: Entry, first_date: str | None) -> None:
+def _plan_show(cfg: Config, conn: sqlite3.Connection, plan: Plan, entry: Entry) -> None:
     item, cls = entry.item, entry.cls
-    raw = cls.show or item.playlist or item.channel
-    key = safe_name(raw).casefold()
+    if not (cls.show or "").strip():
+        raise FilingError("Show name is required.")
+    key = safe_name(cls.show).casefold()
     ctx = plan.shows.get(key)
     new_ctx = ctx is None
     if new_ctx:
-        ctx = _resolve_show(cfg, conn, raw, first_date, cls.show_year)
+        ctx = _resolve_show(cfg, conn, cls.show, None, cls.show_year or item.year)
         plan.shows[key] = ctx
     if cls.season < 0:
         raise FilingError("Season cannot be negative")
@@ -491,25 +387,20 @@ def _plan_show(cfg: Config, conn: sqlite3.Connection, plan: Plan, entry: Entry, 
         Op("link", dest, "video", src=item.path),
         Op("write", dest.with_suffix(".nfo"), "nfo", data=_xml("episodedetails", [
             ("title", cls.title), ("showtitle", ctx.name), ("season", cls.season),
-            ("episode", episode), ("plot", item.plot), ("aired", item.upload_date),
-            ("premiered", item.upload_date), *youtube_fields(item, cls.title),
-        ], item.video_id if item.has_real_id else None)),
+            ("episode", episode), ("plot", cls.plot or item.plot)])),
         *_thumb_op(item, dest.with_name(f"{dest.stem}-thumb.jpg")),
-        *_subtitle_ops(item, dest),
     ]
     if new_ctx and not ctx.exists:
         ctx.ops = [
             Op("write", ctx.folder / "tvshow.nfo", "show-nfo", data=_xml("tvshow", [
-                ("title", ctx.name), ("plot", cls.show_plot or item.plot),
-                ("premiered", ctx.premiered), ("year", ctx.year),
-                ("studio", item.channel),
-            ], None)),
+                ("title", ctx.name), ("plot", cls.show_plot or cls.plot or item.plot),
+                ("year", ctx.year)])),
             *_thumb_op(item, ctx.folder / "poster.jpg"),
-            *_fanart_op(item, ctx.folder),
         ]
 
 
-def _plan_single_folder(entry: Entry, base: str, parent: Path | None = None) -> None:
+def _plan_single_folder(entry: Entry, base: str, parent: Path | None = None, nfo: bool = True,
+                        poster: str = "poster.jpg") -> None:
     """Movies and Videos: <parent>/<base>/<base>.ext with an NFO and poster beside it."""
     item, cls = entry.item, entry.cls
     folder = (parent or entry.root) / base
@@ -517,40 +408,118 @@ def _plan_single_folder(entry: Entry, base: str, parent: Path | None = None) -> 
         raise FilingError(f"Folder already exists: {folder}")
     dest = folder / f"{base}{item.ext}"
     entry.dest = dest
-    entry.ops = [
-        Op("link", dest, "video", src=item.path),
-        Op("write", dest.with_suffix(".nfo"), "nfo", data=_xml("movie", [
-            ("title", cls.name or cls.title), ("plot", item.plot),
-            ("premiered", item.upload_date),
-            ("year", cls.year or (item.upload_date or "")[:4]), ("studio", item.channel),
-            *youtube_fields(item, cls.name or cls.title),
-        ], item.video_id if item.has_real_id else None)),
-        *_thumb_op(item, folder / "poster.jpg"),
-        *_fanart_op(item, folder),
-        *_subtitle_ops(item, dest),
-    ]
+    entry.ops = [Op("link", dest, "video", src=item.path)]
+    if nfo:
+        entry.ops.append(Op("write", dest.with_suffix(".nfo"), "nfo", data=_xml("movie", [
+            ("title", cls.name or cls.title), ("plot", cls.plot or item.plot),
+            ("year", cls.year or item.year)])))
+    entry.ops += _thumb_op(item, folder / poster)
 
 
 def _plan_music(entry: Entry) -> None:
-    """Music: <Music>/<Artist>/<Album>/[NN - ]<Title>.ext, audio only, tagged for Jellyfin."""
+    """Music: <Music>/<Artist>/<Album>/[NN - ]<Title>.ext, tagged with the chosen fields."""
     item, cls = entry.item, entry.cls
     artist, album = (cls.artist or "").strip(), (cls.album or "").strip()
     if not artist:
         raise FilingError("Artist is required.")
     if not album:
         raise FilingError("Album is required.")
+    if not (cls.title or "").strip():
+        raise FilingError("Title is required.")
     if cls.track is not None and cls.track < 1:
         raise FilingError("Track number must be 1 or higher")
-    ext = audio_ext(item.path)
     folder = _reuse_dir(_reuse_dir(entry.root, safe_name(artist)), safe_name(album))
     stem = safe_name(cls.title)
     if cls.track:
         stem = f"{cls.track:02d} - {stem}"
-    entry.dest = folder / f"{stem}{ext}"
-    entry.ops = [Op("extract", entry.dest, "audio", src=item.path, tags={
+    entry.dest = folder / f"{stem}{item.ext}"
+    entry.ops = [Op("retag", entry.dest, "audio", src=item.path, tags={
         "title": cls.title, "artist": artist, "album_artist": artist, "album": album,
-        "track": cls.track, "date": cls.year or item.release_year or item.year,
-    })]
+        "track": cls.track, "date": cls.year or item.year})]
+
+
+def _fit_filename(prefix: str, title: str, tail: str) -> str:
+    """prefix + title + tail, with the title shortened so the whole name stays under the filename limit."""
+    room = MAX_FILENAME_BYTES - len(prefix.encode()) - len(tail.encode())
+    cut = title.encode()[: max(room, 8)].decode("utf-8", "ignore").rstrip(". ")
+    return f"{prefix}{cut}{tail}"
+
+
+def _plan_album(entry: Entry) -> None:
+    """Album bundle, in the Lidarr naming the library already uses:
+    <Artist>/<Album> (<Year>)/[<Medium> NN/]<Artist> - <Album> - NN - <Title> <Quality>.ext, plus cover.<ext>.
+    """
+    item, cls = entry.item, entry.cls
+    artist, album = (cls.artist or "").strip(), (cls.album or "").strip()
+    if not artist:
+        raise FilingError("Album artist is required.")
+    if not album:
+        raise FilingError("Album title is required.")
+    if not cls.tracks:
+        raise FilingError("The album has no tracks.")
+    if cls.year is not None and not 1800 <= cls.year <= 2999:
+        raise FilingError(f"Year must be between 1800 and 2999, not {cls.year}")
+    known = {t.rel: t for t in item.album.tracks}
+    seen: set[tuple[int, int]] = set()
+    edits = []
+    for edit in cls.tracks:
+        if edit.rel not in known:
+            raise FilingError(f"Unknown track: {edit.rel}")
+        label = Path(edit.rel).name
+        if not (edit.title or "").strip():
+            raise FilingError(f"{label}: a title is required.")
+        if edit.track is None or edit.track < 1:
+            raise FilingError(f"{label}: a track number of 1 or more is required.")
+        if edit.disc is not None and edit.disc < 1:
+            raise FilingError(f"{label}: the disc number must be 1 or more.")
+        key = (edit.disc or 1, edit.track)
+        if key in seen:
+            raise FilingError(f"{label}: disc {key[0]} track {key[1]} is used twice.")
+        seen.add(key)
+        edits.append(edit)
+
+    artist_name, album_name = safe_name(artist), safe_name(album)
+    folder_name = f"{album_name} ({cls.year})" if cls.year else album_name
+    artist_dir = _reuse_dir(entry.root, artist_name)
+    folder = _reuse_dir(artist_dir, folder_name)
+    if folder.exists():
+        raise FilingError(f"Album folder already exists: {folder}")
+    multi = len({e.disc or 1 for e in edits}) > 1
+    medium = safe_name(cls.medium or item.album.medium or "CD")
+    entry.dest = folder
+    entry.ops = []
+    for edit in sorted(edits, key=lambda e: (e.disc or 1, e.track)):
+        disc, ext = edit.disc or 1, known[edit.rel].ext
+        quality = known[edit.rel].quality
+        directory = folder / f"{medium} {disc:02d}" if multi else folder
+        name = _fit_filename(f"{artist_name} - {album_name} - {edit.track:02d} - ", safe_name(edit.title),
+                             f" {quality}" if quality else "")
+        entry.ops.append(Op("retag", directory / f"{name}{ext}", "audio", src=item.path / edit.rel, tags={
+            "title": edit.title, "artist": edit.artist or artist, "album_artist": artist, "album": album,
+            "track": edit.track, "disc": disc if multi else None, "date": cls.year}))
+    if item.thumb:
+        entry.ops.append(Op("link", folder / f"cover{item.thumb.suffix.lower()}", "thumbnail", src=item.thumb))
+
+
+def _plan_author_title(entry: Entry, audiobook: bool) -> None:
+    """Books and audiobooks: <root>/<Author>/<Title>/<Title>.ext."""
+    item, cls = entry.item, entry.cls
+    author = (cls.author or "").strip()
+    if not author:
+        raise FilingError("Author is required.")
+    if not (cls.title or "").strip():
+        raise FilingError("Title is required.")
+    author_dir = _reuse_dir(entry.root, safe_name(author))
+    _plan_single_folder(entry, safe_name(cls.title), parent=author_dir, nfo=False,
+                        poster="cover.jpg" if audiobook else "poster.jpg")
+    if audiobook:
+        meta = {"title": cls.title, "authors": [author]}
+        if cls.year or item.year:
+            meta["publishedYear"] = str(cls.year or item.year)
+        entry.ops.append(Op("write", entry.dest.parent / "metadata.json", "metadata",
+                            data=(json.dumps(meta, ensure_ascii=False, indent=2) + "\n").encode()))
+    elif item.thumb:
+        entry.ops = [op for op in entry.ops if op.role != "thumbnail"]
 
 
 def _check_paths(plan: Plan) -> None:
@@ -578,24 +547,7 @@ def _check_paths(plan: Plan) -> None:
 def build_plan(cfg: Config, conn: sqlite3.Connection, pairs: list[tuple[QueueItem, Classification]]) -> Plan:
     plan = Plan()
     roots = {"show": cfg.shows_dir, "movie": cfg.movies_dir, "video": cfg.videos_dir,
-             "music": cfg.music_dir}
-    # Specials (Season 0) never set the show's premiere year, poster or plot: plan them after the
-    # regular episodes, and take the earliest date from regular episodes when there are any.
-    pairs = sorted(pairs, key=lambda pair: pair[1].type == "show" and pair[1].season == 0)
-    regular = {safe_name(c.show or i.playlist or i.channel).casefold() for i, c in pairs
-               if c.type == "show" and c.season != 0 and (c.show or i.playlist or i.channel)}
-    earliest: dict[str, str] = {}
-    for item, cls in pairs:
-        if cls.type == "show":
-            try:
-                key = safe_name(cls.show or item.playlist or item.channel).casefold()
-            except FilingError:
-                continue
-            if cls.season == 0 and key in regular:
-                continue
-            if item.upload_date and (key not in earliest or item.upload_date < earliest[key]):
-                earliest[key] = item.upload_date
-
+             "music": cfg.music_dir, "audiobook": cfg.audiobooks_dir, "book": cfg.books_dir}
     for item, cls in pairs:
         root = roots.get(cls.type)
         if root is None:
@@ -604,20 +556,33 @@ def build_plan(cfg: Config, conn: sqlite3.Connection, pairs: list[tuple[QueueIte
         if not root.is_dir():
             plan.errors.append(f"Library folder does not exist: {root}")
             continue
+        if cls.type not in allowed_types(item.kind):
+            plan.errors.append(f"{item.path.name} is {item.kind} and cannot be filed as {TYPE_LABELS[cls.type]}.")
+            continue
+        if not (item.path.is_dir() if item.kind == "album" else item.path.is_file()):
+            plan.errors.append(f"The staged file is missing: {item.original_name}")
+            continue
         entry = Entry(item, cls, root)
         try:
             if cls.type == "show":
-                key = safe_name(cls.show or item.playlist or item.channel).casefold()
-                _plan_show(cfg, conn, plan, entry, earliest.get(key))
+                _plan_show(cfg, conn, plan, entry)
             elif cls.type == "movie":
                 year = cls.year or item.year
+                if not (cls.title or "").strip():
+                    raise FilingError("Title is required.")
                 if not year:
-                    raise FilingError(f"'{cls.title}' has no upload date; enter a year.")
+                    raise FilingError(f"'{cls.title}' has no year; enter one.")
+                if not 1800 <= year <= 2999:
+                    raise FilingError(f"Year must be between 1800 and 2999, not {year}")
                 cls.year = year
                 _plan_single_folder(entry, f"{safe_name(cls.title)} ({year})")
             elif cls.type == "music":
-                _plan_music(entry)
+                _plan_album(entry) if item.kind == "album" else _plan_music(entry)
+            elif cls.type in ("book", "audiobook"):
+                _plan_author_title(entry, cls.type == "audiobook")
             else:
+                if not (cls.name or cls.title or "").strip():
+                    raise FilingError("A name is required.")
                 _plan_single_folder(entry, safe_name(cls.name or cls.title),
                                     resolve_video_folder(cfg, cls.folder))
         except FilingError as exc:
@@ -643,8 +608,8 @@ def _run_op(op: Op, manifest: dict, created: list[Path], created_dirs: list[str]
     before = len(created_dirs)
     _mkdirs(op.dst.parent, created_dirs)
     manifest["dirs"].extend(created_dirs[before:])
-    if op.kind == "extract":
-        digest = _extract_audio(op)
+    if op.kind == "retag":
+        digest = _retag_audio(op)
         created.append(op.dst)
         manifest["files"].append({"path": str(op.dst), "kind": "write", "role": op.role, "sha256": digest})
     elif op.kind == "link":
@@ -685,7 +650,7 @@ def _friendly(exc: OSError, op: Op | None) -> str:
 
 
 def apply_plan(cfg: Config, conn: sqlite3.Connection, plan: Plan) -> None:
-    """Create all files, then record them. Any failure removes everything this call created."""
+    """Create all files, record them, then remove the staged copies. Any failure undoes what was created."""
     if not plan.ok:
         raise FilingError("; ".join(plan.errors))
     created: list[Path] = []
@@ -699,9 +664,12 @@ def apply_plan(cfg: Config, conn: sqlite3.Connection, plan: Plan) -> None:
                     _run_op(current, ctx.manifest, created, created_dirs)
             for entry in plan.entries:
                 # Video last: Jellyfin's folder monitor can index it the moment it appears, and an NFO
-                # written afterwards is not re-read, leaving the episode without season/episode numbers.
-                for current in sorted(entry.ops, key=lambda op: op.role == "video"):
+                # written afterwards is not re-read.
+                for current in sorted(entry.ops, key=lambda op: op.role in ("video", "audio")):
                     _run_op(current, entry.manifest, created, created_dirs)
+                    if current.src is not None and current.role in ("video", "audio", "thumbnail"):
+                        entry.manifest["restore"].append({"from": str(current.dst), "to": str(current.src),
+                                                          "role": current.role})
         finally:
             os.umask(old_umask)
         with conn:
@@ -713,28 +681,39 @@ def apply_plan(cfg: Config, conn: sqlite3.Connection, plan: Plan) -> None:
                         (ctx.name, ctx.folder.name, ctx.premiered, 0 if ctx.exists else 1,
                          json.dumps(ctx.manifest, ensure_ascii=False), now_iso())).lastrowid
             for entry in plan.entries:
-                metadata = {
-                    "title": entry.cls.title, "name": entry.cls.name, "year": entry.cls.year,
-                    "plot": entry.item.plot, "upload_date": entry.item.upload_date,
-                    "channel": entry.item.channel,
-                }
-                if entry.cls.type == "music":
-                    metadata.update(artist=entry.cls.artist, album=entry.cls.album, track=entry.cls.track)
+                cls = entry.cls
+                metadata = {"title": cls.title, "name": cls.name, "year": cls.year, "uploader": entry.item.uploader,
+                            "artist": cls.artist, "album": cls.album, "track": cls.track, "author": cls.author,
+                            "tracks": len(cls.tracks) or None}
                 conn.execute(
-                    "INSERT INTO filings (video_id, type, source_path, dest_path, show_id, season,"
+                    "INSERT INTO filings (item_id, type, source_path, dest_path, show_id, season,"
                     " episode, metadata, manifest, filed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (entry.item.video_id, entry.cls.type, str(entry.item.path), str(entry.dest),
+                    (entry.item.item_id, cls.type, str(entry.item.path), str(entry.dest),
                      entry.show.show_id if entry.show else None, entry.season, entry.episode,
                      json.dumps(metadata, ensure_ascii=False),
                      json.dumps(entry.manifest, ensure_ascii=False), now_iso()))
-                log_event(conn, entry.item.video_id, "file",
-                          {"type": entry.cls.type, "dest": str(entry.dest)})
+                conn.execute("UPDATE uploads SET state = 'filed', updated_at = ? WHERE item_id = ?",
+                             (now_iso(), entry.item.item_id))
+                log_event(conn, entry.item.item_id, "file", {"type": cls.type, "dest": str(entry.dest)})
     except OSError as exc:
         _rollback(created, created_dirs)
         raise FilingError(_friendly(exc, current)) from exc
     except Exception:
         _rollback(created, created_dirs)
         raise
+    for entry in plan.entries:
+        _remove_staged(entry.item)
+
+
+def _remove_staged(item: QueueItem) -> None:
+    """Drop the staged copies once the library holds the file. Failures only leave stray staging files."""
+    for path in (item.path, item.thumb):
+        try:
+            if path is not None:
+                path.unlink()
+        except OSError:
+            pass
+    shutil.rmtree(item.path.parent, ignore_errors=True)
 
 
 def _remove_files(manifest: dict, kept: list[str]) -> None:
@@ -764,29 +743,39 @@ def _remove_dirs(directories: list[str]) -> None:
             pass  # not empty or already gone
 
 
-def undo_filing(cfg: Config, conn: sqlite3.Connection, video_id: str) -> list[str]:
-    """Remove what a filing created. Returns any paths left in place. Never touches the source."""
-    row = conn.execute("SELECT * FROM filings WHERE video_id = ?", (video_id,)).fetchone()
+def _restore_staged(manifest: dict) -> None:
+    """Link the filed video (and thumbnail) back to where they were staged, before anything is removed."""
+    for record in manifest.get("restore", []):
+        source, library = Path(record["to"]), Path(record["from"])
+        if os.path.lexists(source):
+            continue
+        if not os.path.lexists(library):
+            if record["role"] == "thumbnail":
+                continue
+            raise FilingError("The library copy is gone and the staged copy was removed, so this file "
+                              "cannot be restored. Nothing was changed.")
+        source.parent.mkdir(parents=True, exist_ok=True)
+        os.link(library, source, follow_symlinks=False)
+
+
+def undo_filing(cfg: Config, conn: sqlite3.Connection, item_id: str) -> list[str]:
+    """Return a filed upload to the queue. Returns any paths left in place because they changed."""
+    row = conn.execute("SELECT * FROM filings WHERE item_id = ?", (item_id,)).fetchone()
     if row is None:
-        raise FilingError("That video is not filed.")
+        raise FilingError("That upload is not filed.")
     manifest = json.loads(row["manifest"])
-    for record in manifest["files"]:
-        if record["role"] != "video":
-            continue
-        try:
-            stat = os.lstat(record["path"])
-        except FileNotFoundError:
-            continue
-        if stat.st_ino == record["ino"] and stat.st_nlink < 2:
-            raise FilingError(
-                "The source copy is gone, so this is the last copy of the video. Undo would delete it, "
-                "so nothing was changed.")
+    try:
+        _restore_staged(manifest)
+    except OSError as exc:
+        raise FilingError(f"Could not restore the staged copy: {exc.strerror or exc}") from exc
 
     kept: list[str] = []
     _remove_files(manifest, kept)
     _remove_dirs(manifest.get("dirs", []))
     with conn:
-        conn.execute("DELETE FROM filings WHERE video_id = ?", (video_id,))
+        conn.execute("DELETE FROM filings WHERE item_id = ?", (item_id,))
+        conn.execute("UPDATE uploads SET state = 'queued', updated_at = ? WHERE item_id = ?",
+                     (now_iso(), item_id))
         show_id = row["show_id"]
         if show_id is not None:
             remaining = conn.execute("SELECT COUNT(*) FROM filings WHERE show_id = ?",
@@ -803,5 +792,5 @@ def undo_filing(cfg: Config, conn: sqlite3.Connection, video_id: str) -> list[st
                                 _remove_dirs([str(child)])
                     _remove_dirs([str(folder)])
                 conn.execute("DELETE FROM shows WHERE id = ?", (show_id,))
-        log_event(conn, video_id, "undo", {"dest": row["dest_path"], "kept": kept})
+        log_event(conn, item_id, "undo", {"dest": row["dest_path"], "kept": kept})
     return kept

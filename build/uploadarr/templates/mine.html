@@ -1,0 +1,22 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>My uploads</h1>
+{% if not items %}<p>You have not uploaded anything yet.</p>{% endif %}
+{% if items %}
+<div class="table-wrap"><table>
+  <thead><tr><th>File</th><th>Size</th><th>Uploaded</th><th>Status</th></tr></thead>
+  <tbody>
+  {% for item in items %}
+  <tr>
+    <td>{{ item.original_name }}{% if item.album %} <span class="tag">album, {{ item.album.tracks|length }} tracks</span>{% endif %}</td>
+    <td>{{ "%.1f"|format(item.size / 1048576) }} MB</td>
+    <td>{{ item.created_at }}</td>
+    <td>{% if item.state == "queued" %}Waiting for review
+      {% elif item.state == "filed" %}Filed
+      {% else %}Rejected{% if item.reason %}: {{ item.reason }}{% endif %}{% endif %}</td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table></div>
+{% endif %}
+{% endblock %}

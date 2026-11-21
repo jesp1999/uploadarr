@@ -1,207 +1,224 @@
-"""Read-only scan of youtarr's download directory."""
+"""The upload queue: stream a file into staging, validate it, and keep its row."""
 from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
-import xml.etree.ElementTree as ET
+import shutil
+import subprocess
+import unicodedata
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import BinaryIO
 
+from .bundles import AlbumInfo, ZipRejected, build_album
+from .config import Config
+from .db import log_event, now_iso
+from .suggest import Suggestion, suggest
+from .validate import InvalidMedia, Probe, validate_file
+
+CHUNK = 1 << 20
+MAX_NAME_BYTES = 150
 VIDEO_EXTS = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v"}
-THUMB_EXTS = (".jpg", ".jpeg", ".png", ".webp")
-SUB_EXTS = {".srt", ".vtt", ".ass"}
-ID_IN_BRACKETS = re.compile(r"\[([A-Za-z0-9_-]{11})\]")
-ID_AT_FOLDER_END = re.compile(r" - ([A-Za-z0-9_-]{11})$")
-YEAR_IN_NAME = re.compile(r"\((\d{4})\)")
-INCOMPLETE = re.compile(r"\.(part|ytdl|temp)(\.|$)|\.f\d+\.[a-z0-9]+$", re.I)
+
+
+class UploadRejected(Exception):
+    """An upload that was refused. `status` is the HTTP status to answer with."""
+
+    def __init__(self, message: str, status: int = 422):
+        super().__init__(message)
+        self.status = status
 
 
 @dataclass
 class QueueItem:
-    video_id: str
-    has_real_id: bool
+    item_id: str
     path: Path
-    channel: str
-    title: str
-    upload_date: str | None = None  # YYYY-MM-DD
-    year: int | None = None
-    plot: str = ""
-    thumb: Path | None = None
-    fanart: Path | None = None
-    subtitles: list[Path] = field(default_factory=list)
-    playlist: str | None = None
-    playlist_index: int | None = None
-    size: int = 0
-    duration: int | None = None  # seconds
-    categories: list[str] = field(default_factory=list)
-    tags: list[str] = field(default_factory=list)
-    # YouTube Music style metadata, present on official audio uploads and "Topic" channels.
-    music_artist: str = ""
-    music_track: str = ""
-    music_album: str = ""
-    release_year: int | None = None
+    uploader: str
+    original_name: str
+    kind: str
+    size: int
+    sha256: str
+    duration: int | None
+    thumb: Path | None
+    tags: dict[str, str]
+    suggestion: Suggestion
+    state: str
+    reason: str
+    created_at: str
+    has_cover: bool = False
+    album: AlbumInfo | None = None
+    extra: dict = field(default_factory=dict)
 
     @property
     def ext(self) -> str:
         return self.path.suffix.lower()
 
+    @property
+    def title(self) -> str:
+        return self.suggestion.title or Path(self.original_name).stem
 
-def _date(raw: object) -> str | None:
-    text = str(raw or "").strip()
-    match = re.fullmatch(r"(\d{4})-?(\d{2})-?(\d{2})", text)
-    return f"{match[1]}-{match[2]}-{match[3]}" if match else None
+    @property
+    def year(self) -> int | None:
+        return self.suggestion.year
+
+    @property
+    def plot(self) -> str:
+        return self.suggestion.plot
 
 
-# Info files reach 700 KB, so keep only the fields used, keyed by mtime.
-_info_cache: dict[str, tuple[int, dict]] = {}
+def safe_filename(raw: str) -> str:
+    """One safe path component that keeps the extension, or raise."""
+    text = unicodedata.normalize("NFKC", raw or "")
+    text = re.split(r"[\\/]", text)[-1]
+    text = "".join(ch for ch in text if unicodedata.category(ch)[0] != "C")
+    text = re.sub(r"\s+", " ", text).strip(" .")
+    suffix = Path(text).suffix
+    stem = text[: len(text) - len(suffix)].strip(" .")
+    if not stem or not suffix or stem.strip(".") == "":
+        raise UploadRejected("That filename is not usable. Rename the file and try again.")
+    budget = MAX_NAME_BYTES - len(suffix.encode())
+    stem = stem.encode()[:budget].decode("utf-8", "ignore").strip(" .")
+    if not stem:
+        raise UploadRejected("That filename is not usable. Rename the file and try again.")
+    return stem + suffix
 
 
-def _read_info(info_dir: Path | None, video_id: str) -> dict:
-    if not info_dir:
-        return {}
-    path = info_dir / f"{video_id}.info.json"
+def _stream_to(cfg: Config, dest: Path, stream: BinaryIO, content_length: int | None) -> tuple[int, str]:
+    digest, total = hashlib.sha256(), 0
+    with open(dest, "wb") as out:
+        while True:
+            chunk = stream.read(CHUNK)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > cfg.max_upload_bytes:
+                raise UploadRejected(f"The file is larger than the {cfg.max_upload_bytes} byte limit.", 413)
+            if shutil.disk_usage(cfg.staging_dir).free - (content_length or total) < cfg.min_free_bytes:
+                raise UploadRejected("The server is low on disk space. Try again later.", 507)
+            digest.update(chunk)
+            out.write(chunk)
+    return total, digest.hexdigest()
+
+
+def _make_thumb(path: Path, probe: Probe, directory: Path) -> Path | None:
+    if probe.kind == "video":
+        seek = ["-ss", f"{max(0.0, (probe.duration or 0) * 0.1):.2f}"]
+    elif probe.kind == "audio" and probe.has_cover:
+        seek = []
+    else:
+        return None
+    thumb = directory / "thumb.jpg"
     try:
-        mtime = path.stat().st_mtime_ns
-    except OSError:
-        return {}
-    cached = _info_cache.get(str(path))
-    if cached and cached[0] == mtime:
-        return cached[1]
+        subprocess.run(["ffmpeg", "-nostdin", "-y", "-loglevel", "error", *seek, "-i", str(path),
+                        "-frames:v", "1", "-vf", "scale=480:-2", str(thumb)],
+                       capture_output=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return thumb if thumb.is_file() and thumb.stat().st_size else None
+
+
+def ingest(cfg: Config, conn, uploader: str, filename: str, stream: BinaryIO,
+           content_length: int | None, allow_zip: bool = False) -> QueueItem:
+    """Stream, validate and queue one upload. Raises UploadRejected and leaves nothing behind."""
+    if content_length is not None and content_length > cfg.max_upload_bytes:
+        raise UploadRejected(f"The file is larger than the {cfg.max_upload_bytes} byte limit.", 413)
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    keep = ("title", "description", "upload_date", "channel", "uploader",
-            "playlist", "playlist_title", "playlist_index", "duration", "categories", "tags",
-            "artist", "track", "album", "release_year", "creator")
-    info = {key: raw.get(key) for key in keep}
-    _info_cache[str(path)] = (mtime, info)
-    return info
-
-
-def _read_nfo(path: Path) -> dict:
+        name = safe_filename(filename)
+        is_zip = Path(name).suffix.lower() == ".zip"
+        if is_zip and not allow_zip:
+            raise UploadRejected("Zip uploads are limited to trusted accounts.", 403)
+    except UploadRejected as exc:
+        _log_rejected(conn, uploader, filename, str(exc))
+        raise
+    item_id = uuid.uuid4().hex
+    directory = cfg.staging_dir / item_id
+    directory.mkdir(parents=True)
     try:
-        root = ET.parse(path).getroot()
-    except (OSError, ET.ParseError):
-        return {}
-    return {
-        "title": root.findtext("title"),
-        "description": root.findtext("plot"),
-        "upload_date": root.findtext("premiered") or root.findtext("aired"),
-        "channel": root.findtext("studio"),
-    }
+        size, sha256 = _stream_to(cfg, directory / ".partial", stream, content_length)
+        final = directory / name
+        (directory / ".partial").rename(final)
+        if is_zip:
+            album, thumb, size, duration = build_album(cfg, final, directory)
+            kind, path = "album", directory / "album"
+            probe = {"container": "zip", "tags": {}, "has_cover": thumb is not None, "album": album.to_json(),
+                     "thumb": thumb.relative_to(directory).as_posix() if thumb else None}
+        else:
+            media = validate_file(final)
+            thumb = _make_thumb(final, media, directory)
+            kind, path, duration = media.kind, final, media.duration
+            probe = {"container": media.container, "tags": media.tags, "has_cover": media.has_cover,
+                     "thumb": thumb.name if thumb else None}
+    except (InvalidMedia, ZipRejected) as exc:
+        shutil.rmtree(directory, ignore_errors=True)
+        _log_rejected(conn, uploader, filename, str(exc))
+        raise UploadRejected(str(exc), getattr(exc, "status", 422)) from exc
+    except BaseException as exc:
+        shutil.rmtree(directory, ignore_errors=True)
+        if isinstance(exc, UploadRejected):
+            _log_rejected(conn, uploader, filename, str(exc))
+        raise
+    stamp = now_iso()
+    with conn:
+        conn.execute(
+            "INSERT INTO uploads (item_id, uploader, original_name, path, kind, size, sha256, duration, probe,"
+            " state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)",
+            (item_id, uploader, filename, str(path), kind, size, sha256, duration, json.dumps(probe), stamp, stamp))
+        log_event(conn, item_id, "upload", {"user": uploader, "name": name, "size": size, "kind": kind})
+    return get_item(conn, item_id)
 
 
-def _clean_stem(stem: str) -> str:
-    text = ID_IN_BRACKETS.sub("", stem)
-    text = YEAR_IN_NAME.sub("", text)
-    return re.sub(r"\s+", " ", text).strip(" -") or stem
+def _log_rejected(conn, uploader: str, filename: str, reason: str) -> None:
+    with conn:
+        log_event(conn, None, "upload-rejected", {"user": uploader, "name": filename[:200], "reason": reason})
 
 
-def _extract_id(path: Path, rel: str) -> tuple[str, bool]:
-    matches = ID_IN_BRACKETS.findall(path.stem)
-    if matches:
-        return matches[-1], True
-    folder = ID_AT_FOLDER_END.search(path.parent.name)
-    if folder:
-        return folder[1], True
-    return "file-" + hashlib.sha1(rel.encode("utf-8")).hexdigest()[:16], False
-
-
-def _sidecars(video: Path, names: list[str]) -> tuple[Path | None, Path | None, list[Path]]:
-    stem = video.stem
-    thumb = fanart = None
-    for ext in THUMB_EXTS:
-        if stem + ext in names:
-            thumb = video.with_name(stem + ext)
-            break
-    for ext in THUMB_EXTS:
-        if f"{stem}-fanart{ext}" in names:
-            fanart = video.with_name(f"{stem}-fanart{ext}")
-            break
-    if thumb is None and "poster.jpg" in names:
-        thumb = video.with_name("poster.jpg")
-    subs = [video.with_name(name) for name in sorted(names)
-            if name.startswith(stem + ".") and Path(name).suffix.lower() in SUB_EXTS]
-    return thumb, fanart, subs
-
-
-def _text(value: object) -> str:
-    return value.strip() if isinstance(value, str) else ""
-
-
-def _year(value: object) -> int | None:
-    return value if isinstance(value, int) and 1800 <= value <= 2999 else None
-
-
-def _strings(value: object) -> list[str]:
-    if not isinstance(value, list):
-        return []
-    return [str(v).strip() for v in value if isinstance(v, str) and v.strip()]
-
-
-def scan_queue(queue_dir: Path, info_dir: Path | None = None) -> list[QueueItem]:
-    items: list[QueueItem] = []
-    for dirpath, dirnames, filenames in os.walk(queue_dir, followlinks=False):
-        dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
-        directory = Path(dirpath)
-        if any(name.endswith((".part", ".ytdl")) for name in filenames):
-            continue  # a download is still being written here
-        for name in sorted(filenames):
-            video = directory / name
-            if (video.suffix.lower() not in VIDEO_EXTS or name.startswith(".")
-                    or INCOMPLETE.search(name) or video.is_symlink()):
-                continue
-            items.append(_build_item(queue_dir, video, filenames, info_dir))
-    return items
-
-
-def _build_item(queue_dir: Path, video: Path, names: list[str], info_dir: Path | None) -> QueueItem:
-    rel = video.relative_to(queue_dir).as_posix()
-    video_id, real_id = _extract_id(video, rel)
-    info = _read_info(info_dir, video_id) if real_id else {}
-    nfo_path = video.with_suffix(".nfo")
-    nfo = _read_nfo(nfo_path) if nfo_path.name in names else {}
-    parts = Path(rel).parts
-
-    def pick(key: str):
-        return info.get(key) or nfo.get(key)
-
-    date = _date(pick("upload_date"))
-    name_year = YEAR_IN_NAME.search(video.stem)
-    year = int(date[:4]) if date else (int(name_year[1]) if name_year else None)
-    index = info.get("playlist_index")
-    thumb, fanart, subs = _sidecars(video, names)
-    duration = info.get("duration")
+def _build(row) -> QueueItem:
+    probe = json.loads(row["probe"])
+    path = Path(row["path"])
+    album = AlbumInfo.from_json(probe["album"]) if probe.get("album") else None
+    p = Probe(kind=row["kind"], container=probe.get("container", ""), duration=row["duration"],
+              tags=probe.get("tags", {}), has_cover=probe.get("has_cover", False))
+    thumb = path.parent / probe["thumb"] if probe.get("thumb") else None
+    if album:
+        suggestion = Suggestion(type="music", title=album.album, artist=album.album_artist,
+                                album=album.album, year=album.year)
+    else:
+        suggestion = suggest(path.name, p)
     return QueueItem(
-        video_id=video_id,
-        has_real_id=real_id,
-        path=video,
-        channel=(pick("channel") or info.get("uploader")
-                 or (parts[0] if len(parts) > 1 else "Unsorted")),
-        title=(pick("title") or _clean_stem(video.stem)).strip(),
-        upload_date=date,
-        year=year,
-        plot=(pick("description") or "").strip(),
-        thumb=thumb,
-        fanart=fanart,
-        subtitles=subs,
-        playlist=info.get("playlist_title") or info.get("playlist"),
-        playlist_index=index if isinstance(index, int) else None,
-        size=video.stat().st_size,
-        duration=round(duration) if isinstance(duration, (int, float)) and duration > 0 else None,
-        categories=_strings(info.get("categories")),
-        tags=_strings(info.get("tags")),
-        music_artist=_text(info.get("artist") or info.get("creator")),
-        music_track=_text(info.get("track")),
-        music_album=_text(info.get("album")),
-        release_year=_year(info.get("release_year")),
-    )
+        item_id=row["item_id"], path=path, uploader=row["uploader"], original_name=row["original_name"],
+        kind=row["kind"], size=row["size"], sha256=row["sha256"],
+        duration=round(row["duration"]) if row["duration"] else None,
+        thumb=thumb if thumb and thumb.exists() else None, tags=p.tags,
+        suggestion=suggestion, state=row["state"], reason=row["reason"],
+        created_at=row["created_at"], has_cover=p.has_cover, album=album)
 
 
-def sort_key(item: QueueItem) -> tuple:
-    """Playlist order when youtarr recorded one, then upload date, then title."""
-    return (item.playlist_index is None, item.playlist_index or 0,
-            item.upload_date or "9999", item.title.casefold())
+def get_item(conn, item_id: str) -> QueueItem | None:
+    row = conn.execute("SELECT * FROM uploads WHERE item_id = ?", (item_id,)).fetchone()
+    return _build(row) if row else None
+
+
+def list_items(conn, state: str, uploader: str | None = None) -> list[QueueItem]:
+    sql, args = "SELECT * FROM uploads WHERE state = ?", [state]
+    if uploader is not None:
+        sql += " AND uploader = ?"
+        args.append(uploader)
+    return [_build(r) for r in conn.execute(sql + " ORDER BY created_at, item_id", args)]
+
+
+def list_for_user(conn, uploader: str) -> list[QueueItem]:
+    rows = conn.execute("SELECT * FROM uploads WHERE uploader = ? ORDER BY created_at DESC, item_id", (uploader,))
+    return [_build(r) for r in rows]
+
+
+def reject(cfg: Config, conn, item_id: str, reason: str) -> None:
+    row = conn.execute("SELECT path FROM uploads WHERE item_id = ? AND state = 'queued'", (item_id,)).fetchone()
+    if row is None:
+        raise UploadRejected("That upload is not waiting in the queue.", 404)
+    shutil.rmtree(Path(row["path"]).parent, ignore_errors=True)
+    with conn:
+        conn.execute("UPDATE uploads SET state = 'rejected', reason = ?, updated_at = ? WHERE item_id = ?",
+                     (reason, now_iso(), item_id))
+        log_event(conn, item_id, "reject", {"reason": reason})

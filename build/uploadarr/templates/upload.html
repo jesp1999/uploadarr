@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Upload</h1>
+<p>Video, audio, audiobooks (<code>.m4b</code>, <code>.mp3</code>) and books (<code>.epub</code>, <code>.pdf</code>, <code>.cbz</code>, <code>.mobi</code>, <code>.azw3</code>).
+{% if identity.can_zip %}As a trusted account you can also upload a <code>.zip</code> holding one music album; it is checked track by track.{% else %}Zip uploads are limited to trusted accounts.{% endif %}
+Each file is checked as it arrives; damaged or unsupported files are refused with a reason. An admin files accepted uploads into the libraries.</p>
+<form id="upload-form" data-max="{{ max_bytes }}" data-zip="{{ 1 if identity.can_zip else 0 }}" data-url="{{ url_for('upload') }}">
+  <label for="files">Choose files</label>
+  <input id="files" type="file" multiple>
+  <div class="actions"><button type="submit" class="primary">Upload</button></div>
+</form>
+<ul id="results" aria-live="polite"></ul>
+<script src="{{ url_for('static', filename='upload.js') }}" defer></script>
+{% endblock %}
