@@ -179,12 +179,3 @@ def test_unsafe_and_long_titles_stay_safe(cfg, conn, tmp_path):
     names = [p.name for p in cfg.music_dir.rglob("*") if p.is_file()]
     assert all(len(n.encode()) <= 255 for n in names) and not any("/" in n for n in names)
     assert not (cfg.music_dir.parent / "evil").exists()
-
-
-def test_single_music_files_are_unchanged(cfg, conn, tmp_path):
-    from conftest import queue_upload
-    item = queue_upload(cfg, conn, make_audio(tmp_path / "s.mp3", tags={"title": "Old"}))
-    plan = build_plan(cfg, conn, [(item, Classification(type="music", title="New", artist="Band", album="LP"))])
-    assert plan.ok
-    apply_plan(cfg, conn, plan)
-    assert (cfg.music_dir / "Band" / "LP" / "New.mp3").is_file()

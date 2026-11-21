@@ -40,4 +40,4 @@ def test_music_flow_with_suggested_tags(cfg, tmp_path):
     page = client.get("/queue").get_data(as_text=True)
     assert 'value="Band"' in page and 'value="LP"' in page and 'value="Song"' in page
     client.post(f"/item/{iid}/file", data={"type": "music", "title": "Song", "artist": "Band", "album": "LP"})
-    assert (cfg.music_dir / "Band" / "LP" / "Song.mp3").is_file()
+    assert len(list((cfg.music_dir / "Band" / "LP").glob("Band - LP - Song MP3-*.mp3"))) == 1

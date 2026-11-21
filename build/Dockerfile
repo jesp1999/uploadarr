@@ -3,9 +3,9 @@ FROM python:3.13.7-slim-bookworm
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /app
 
-# ffprobe and ffmpeg validate uploads, make thumbnails and write music tags.
+# ffprobe and ffmpeg validate uploads, make thumbnails and write music tags; poppler renders PDF covers.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ffmpeg \
+ && apt-get install -y --no-install-recommends ffmpeg poppler-utils \
  && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .

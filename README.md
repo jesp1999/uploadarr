@@ -27,14 +27,26 @@ All under `/media`, one mount. Filing hardlinks into the library, then removes t
 | Show | `Uploads_Shows/Show (Year)/Season 01/Show - S01E01 - Title.ext`, plus `tvshow.nfo`, `poster.jpg` |
 | Movie | `Uploads_Movies/Title (Year)/Title (Year).ext`, plus NFO and `poster.jpg` |
 | Video | `Uploads_Videos/<Folder>/Name/Name.ext`, plus NFO and `poster.jpg` |
-| Music | `Uploads_Music/Artist/Album/[NN - ]Title.ext`, copied with the chosen tags written |
+| Music | `Uploads_Music/Artist/Album (Year)/Artist - Album - [NN - ]Title Quality.ext` (your Lidarr naming), copied with the chosen tags written; an existing folder for the same album is reused whatever its year |
 | Audiobook | `Uploads_Audiobooks/Author/Title/Title.ext`, plus `metadata.json` and `cover.jpg` |
-| Book | `Uploads_Books/Author/Title/Title.ext` |
+| Book | `Uploads_Books/Author/Title/Title.ext`, plus `cover.jpg` when a cover could be extracted |
 | Album (zip) | `Uploads_Music/Artist/Album (Year)/Artist - Album - NN - Title Quality.ext`, multi-disc `.../Album (Year)/CD 01/...`, plus `cover.jpg` (your Lidarr naming) |
 
 Add each `Uploads_*` folder as an extra folder in the matching Jellyfin, Audiobookshelf or Kavita library. Never
 add them to Sonarr, Radarr or Lidarr. NFOs carry only what the admin confirmed and end with `<lockdata>true</lockdata>`.
 Undo links the file back into staging, removes what the filing created, and returns the item to the queue.
+
+## Covers and upload errors
+
+Book covers are best effort and never block an upload: EPUB (the declared cover image, else an image named like a
+cover), CBZ (the first page in natural order) and PDF (page 1, rendered by poppler's `pdftoppm`). MOBI and AZW3 have
+none. The cover is shown on the review card, filed as `cover.jpg`, and used in the Discord alert.
+
+The upload page calls `/session` before sending each file. A browser whose Authelia login has expired is redirected
+to the portal, which the page recognises, so it says "your sign-in has expired" before a large file is sent. After
+an upload it explains the failure in plain words: the app's own reason (for example "not a valid media file"), or,
+when a proxy or the network answered, whether the connection dropped, the file was too big, the server is
+restarting, or access was denied.
 
 ## Zip uploads (albums)
 
@@ -119,4 +131,4 @@ Needs `ffmpeg` and `ffprobe` on the path.
 
 ## Not yet built
 
-Bulk "file as a show", book cover extraction, zips for anything but music, multi-album zips, and applying the Lidarr naming to single music files.
+Bulk "file as a show", zips for anything but music, multi-album zips, and covers for MOBI and AZW3 books.

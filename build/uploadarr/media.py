@@ -12,8 +12,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import BinaryIO
 
-from .bundles import AlbumInfo, ZipRejected, build_album
+from .bundles import AlbumInfo, ZipRejected, build_album, quality_label
 from .config import Config
+from .covers import book_cover
 from .db import log_event, now_iso
 from .suggest import Suggestion, suggest
 from .validate import InvalidMedia, Probe, validate_file
@@ -49,6 +50,7 @@ class QueueItem:
     created_at: str
     has_cover: bool = False
     album: AlbumInfo | None = None
+    quality: str = ""
     extra: dict = field(default_factory=dict)
 
     @property
@@ -103,6 +105,8 @@ def _stream_to(cfg: Config, dest: Path, stream: BinaryIO, content_length: int | 
 
 
 def _make_thumb(path: Path, probe: Probe, directory: Path) -> Path | None:
+    if probe.kind == "book":
+        return book_cover(path, directory)
     if probe.kind == "video":
         seek = ["-ss", f"{max(0.0, (probe.duration or 0) * 0.1):.2f}"]
     elif probe.kind == "audio" and probe.has_cover:
@@ -149,7 +153,7 @@ def ingest(cfg: Config, conn, uploader: str, filename: str, stream: BinaryIO,
             thumb = _make_thumb(final, media, directory)
             kind, path, duration = media.kind, final, media.duration
             probe = {"container": media.container, "tags": media.tags, "has_cover": media.has_cover,
-                     "thumb": thumb.name if thumb else None}
+                     "thumb": thumb.name if thumb else None, "codec": media.codec, "bit_rate": media.bit_rate}
     except (InvalidMedia, ZipRejected) as exc:
         shutil.rmtree(directory, ignore_errors=True)
         _log_rejected(conn, uploader, filename, str(exc))
@@ -192,7 +196,9 @@ def _build(row) -> QueueItem:
         duration=round(row["duration"]) if row["duration"] else None,
         thumb=thumb if thumb and thumb.exists() else None, tags=p.tags,
         suggestion=suggestion, state=row["state"], reason=row["reason"],
-        created_at=row["created_at"], has_cover=p.has_cover, album=album)
+        created_at=row["created_at"], has_cover=p.has_cover, album=album,
+        quality=quality_label(path.suffix.lower(), probe.get("codec", ""), probe.get("bit_rate"))
+        if row["kind"] == "audio" else "")
 
 
 def get_item(conn, item_id: str) -> QueueItem | None:

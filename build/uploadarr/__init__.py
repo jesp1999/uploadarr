@@ -89,6 +89,13 @@ def create_app(cfg: Config | None = None, start_background: bool = True) -> Flas
     def index():
         return redirect(url_for("queue" if g.identity.is_admin else "upload_page"))
 
+    @app.get("/session")
+    def session_check():
+        """A cheap authenticated request the upload page makes before sending a file, to catch an expired login."""
+        response = jsonify(ok=True)
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
     @app.get("/upload")
     def upload_page():
         return render_template("upload.html", max_bytes=cfg.max_upload_bytes)

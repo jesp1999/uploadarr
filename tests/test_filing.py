@@ -63,8 +63,9 @@ def test_video_layout_with_folder(cfg, conn, video):
 def test_music_is_retagged_with_edited_fields(cfg, conn, tmp_path):
     item = queue_upload(cfg, conn, make_audio(tmp_path / "s.mp3", tags={"title": "Old", "artist": "Old"}))
     file_one(cfg, conn, item, type="music", title="New Title", artist="The Band", album="The Album", track=3)
-    dest = cfg.music_dir / "The Band" / "The Album" / "03 - New Title.mp3"
-    assert dest.is_file()
+    found = list((cfg.music_dir / "The Band" / "The Album").glob("The Band - The Album - 03 - New Title MP3-*.mp3"))
+    assert len(found) == 1
+    dest = found[0]
     tags = json.loads(subprocess.run(
         ["ffprobe", "-v", "error", "-show_format", "-of", "json", str(dest)],
         capture_output=True, text=True, check=True).stdout)["format"]["tags"]
@@ -202,3 +203,47 @@ def test_type_must_fit_the_file_kind(cfg, conn, tmp_path):
         assert not plan.ok and "cannot be filed as" in plan.errors[0], (item.path.name, kind)
     assert filing.allowed_types("book") == ("book",)
     assert filing.allowed_types("audio") == ("music", "audiobook")
+
+
+# --- single music files use the Lidarr naming ----------------------------------------------------
+
+def music(cfg, conn, tmp_path, name="s.mp3", **tags):
+    return queue_upload(cfg, conn, make_audio(tmp_path / name, tags=tags))
+
+
+def test_single_music_follows_lidarr_naming_with_year_and_quality(cfg, conn, tmp_path):
+    item = music(cfg, conn, tmp_path)
+    file_one(cfg, conn, item, type="music", title="Song", artist="Band", album="LP", year=2019, track=4)
+    assert lib_files(cfg.music_dir) == [f"Band/LP (2019)/Band - LP - 04 - Song {item.quality}.mp3"]
+    assert item.quality.startswith("MP3-")
+
+
+def test_single_music_without_track_or_year(cfg, conn, tmp_path):
+    item = music(cfg, conn, tmp_path)
+    file_one(cfg, conn, item, type="music", title="Song", artist="Band", album="LP")
+    assert lib_files(cfg.music_dir) == [f"Band/LP/Band - LP - Song {item.quality}.mp3"]
+
+
+def test_single_music_year_comes_from_the_tags_when_not_given(cfg, conn, tmp_path):
+    item = music(cfg, conn, tmp_path, date="2015-06-01")
+    file_one(cfg, conn, item, type="music", title="Song", artist="Band", album="LP", track=1)
+    assert lib_files(cfg.music_dir)[0].startswith("Band/LP (2015)/")
+
+
+def test_single_music_joins_an_existing_album_folder_whatever_its_year(cfg, conn, tmp_path):
+    (cfg.music_dir / "band" / "lp (2018)").mkdir(parents=True)
+    item = music(cfg, conn, tmp_path)
+    file_one(cfg, conn, item, type="music", title="Song", artist="Band", album="LP", year=2020, track=2)
+    assert lib_files(cfg.music_dir) == [f"band/lp (2018)/Band - LP - 02 - Song {item.quality}.mp3"]
+
+
+def test_quality_label_is_flac_for_flac(cfg, conn, tmp_path):
+    item = music(cfg, conn, tmp_path, name="s.flac")
+    file_one(cfg, conn, item, type="music", title="Song", artist="Band", album="LP", track=1)
+    assert lib_files(cfg.music_dir) == ["Band/LP/Band - LP - 01 - Song FLAC.flac"]
+
+
+def test_single_music_name_stays_within_filename_limits(cfg, conn, tmp_path):
+    item = music(cfg, conn, tmp_path)
+    file_one(cfg, conn, item, type="music", title="x" * 500, artist="B" * 140, album="A" * 140, track=1)
+    assert all(len(p.name.encode()) <= 255 for p in cfg.music_dir.rglob("*") if p.is_file())

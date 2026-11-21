@@ -285,7 +285,8 @@ def _retag_audio(op: Op) -> str:
     The link fails if the destination exists, so nothing is ever overwritten, and the file only
     appears under its real name once it is complete. Returns its sha256.
     """
-    tmp = op.dst.with_name(f".{op.dst.stem}.partial{op.dst.suffix}")
+    # A short fixed-length name: the real filename can already be near the 255-byte limit.
+    tmp = op.dst.with_name(f".{hashlib.sha1(str(op.dst).encode()).hexdigest()[:16]}.partial{op.dst.suffix}")
     tags: list[str] = []
     for key, value in (op.tags or {}).items():
         if value not in (None, ""):
@@ -416,8 +417,24 @@ def _plan_single_folder(entry: Entry, base: str, parent: Path | None = None, nfo
     entry.ops += _thumb_op(item, folder / poster)
 
 
+def _album_folder(artist_dir: Path, album_name: str, year: int | None) -> Path:
+    """The album folder for a single track: an existing one for this album, else <Album> (<Year>)."""
+    wanted = f"{album_name} ({year})" if year else album_name
+    exact = _reuse_dir(artist_dir, wanted)
+    if exact.exists():
+        return exact
+    pattern = re.compile(re.escape(album_name) + r"( \(\d{4}\))?$", re.I)
+    try:
+        matches = [c for c in artist_dir.iterdir() if c.is_dir() and pattern.match(c.name)]
+    except OSError:
+        matches = []
+    return matches[0] if len(matches) == 1 else exact
+
+
 def _plan_music(entry: Entry) -> None:
-    """Music: <Music>/<Artist>/<Album>/[NN - ]<Title>.ext, tagged with the chosen fields."""
+    """A single music file, in the Lidarr naming the library uses:
+    <Artist>/<Album> (<Year>)/<Artist> - <Album> - [NN - ]<Title> <Quality>.ext, tagged with the chosen fields.
+    """
     item, cls = entry.item, entry.cls
     artist, album = (cls.artist or "").strip(), (cls.album or "").strip()
     if not artist:
@@ -428,14 +445,17 @@ def _plan_music(entry: Entry) -> None:
         raise FilingError("Title is required.")
     if cls.track is not None and cls.track < 1:
         raise FilingError("Track number must be 1 or higher")
-    folder = _reuse_dir(_reuse_dir(entry.root, safe_name(artist)), safe_name(album))
-    stem = safe_name(cls.title)
-    if cls.track:
-        stem = f"{cls.track:02d} - {stem}"
-    entry.dest = folder / f"{stem}{item.ext}"
+    year = cls.year or item.year
+    if year is not None and not 1800 <= year <= 2999:
+        raise FilingError(f"Year must be between 1800 and 2999, not {year}")
+    artist_name, album_name = safe_name(artist), safe_name(album)
+    folder = _album_folder(_reuse_dir(entry.root, artist_name), album_name, year)
+    name = _track_filename(artist_name, album_name, f"{cls.track:02d} - " if cls.track else "",
+                           safe_name(cls.title), f" {item.quality}" if item.quality else "")
+    entry.dest = folder / f"{name}{item.ext}"
     entry.ops = [Op("retag", entry.dest, "audio", src=item.path, tags={
         "title": cls.title, "artist": artist, "album_artist": artist, "album": album,
-        "track": cls.track, "date": cls.year or item.year})]
+        "track": cls.track, "date": year})]
 
 
 def _fit_filename(prefix: str, title: str, tail: str) -> str:
@@ -443,6 +463,21 @@ def _fit_filename(prefix: str, title: str, tail: str) -> str:
     room = MAX_FILENAME_BYTES - len(prefix.encode()) - len(tail.encode())
     cut = title.encode()[: max(room, 8)].decode("utf-8", "ignore").rstrip(". ")
     return f"{prefix}{cut}{tail}"
+
+
+def _clip_bytes(text: str, limit: int) -> str:
+    return text.encode()[:limit].decode("utf-8", "ignore").rstrip(". ")
+
+
+def _track_filename(artist: str, album: str, number: str, title: str, tail: str) -> str:
+    """'<Artist> - <Album> - [NN - ]<Title><tail>' within the filename limit.
+
+    The folders keep the full artist and album; here a very long pair is shortened first, then the title.
+    """
+    prefix = f"{artist} - {album} - {number}"
+    if len((prefix + tail).encode()) > MAX_FILENAME_BYTES - 40:
+        prefix = f"{_clip_bytes(artist, 50)} - {_clip_bytes(album, 50)} - {number}"
+    return _fit_filename(prefix, title, tail)
 
 
 def _plan_album(entry: Entry) -> None:
@@ -492,8 +527,8 @@ def _plan_album(entry: Entry) -> None:
         disc, ext = edit.disc or 1, known[edit.rel].ext
         quality = known[edit.rel].quality
         directory = folder / f"{medium} {disc:02d}" if multi else folder
-        name = _fit_filename(f"{artist_name} - {album_name} - {edit.track:02d} - ", safe_name(edit.title),
-                             f" {quality}" if quality else "")
+        name = _track_filename(artist_name, album_name, f"{edit.track:02d} - ", safe_name(edit.title),
+                               f" {quality}" if quality else "")
         entry.ops.append(Op("retag", directory / f"{name}{ext}", "audio", src=item.path / edit.rel, tags={
             "title": edit.title, "artist": edit.artist or artist, "album_artist": artist, "album": album,
             "track": edit.track, "disc": disc if multi else None, "date": cls.year}))
@@ -510,16 +545,13 @@ def _plan_author_title(entry: Entry, audiobook: bool) -> None:
     if not (cls.title or "").strip():
         raise FilingError("Title is required.")
     author_dir = _reuse_dir(entry.root, safe_name(author))
-    _plan_single_folder(entry, safe_name(cls.title), parent=author_dir, nfo=False,
-                        poster="cover.jpg" if audiobook else "poster.jpg")
+    _plan_single_folder(entry, safe_name(cls.title), parent=author_dir, nfo=False, poster="cover.jpg")
     if audiobook:
         meta = {"title": cls.title, "authors": [author]}
         if cls.year or item.year:
             meta["publishedYear"] = str(cls.year or item.year)
         entry.ops.append(Op("write", entry.dest.parent / "metadata.json", "metadata",
                             data=(json.dumps(meta, ensure_ascii=False, indent=2) + "\n").encode()))
-    elif item.thumb:
-        entry.ops = [op for op in entry.ops if op.role != "thumbnail"]
 
 
 def _check_paths(plan: Plan) -> None:
