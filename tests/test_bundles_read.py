@@ -103,7 +103,7 @@ def test_embedded_art_is_extracted_when_no_image_file(cfg, tmp_path):
                     "-map", "0:a", "-map", "1:v", "-c:a", "libmp3lame", "-c:v", "copy", "-id3v2_version", "3", str(tagged)],
                    check=True)
     info, thumb, _, _, staging, _ = build(cfg, tmp_path, {"A/B/01 x.mp3": tagged.read_bytes()})
-    assert info.art is None and info.embedded_art is True and thumb == staging / "thumb.jpg" and thumb.is_file()
+    assert info.art is None and info.embedded_art is True and thumb == staging / "thumb-0.jpg" and thumb.is_file()
 
 
 def test_corrupt_cover_rejects_the_zip(cfg, tmp_path):
@@ -120,13 +120,10 @@ def test_one_bad_track_rejects_everything_and_names_it(cfg, tmp_path):
     assert not (tmp_path / "stage" / "album").exists()
 
 
-def test_two_albums_rejected_by_tags_and_by_folders(cfg, tmp_path):
+def test_two_albums_in_one_folder_rejected_by_tags(cfg, tmp_path):
     tagged = {"x/1.mp3": audio(tmp_path, "a.mp3", album="One"), "x/2.mp3": audio(tmp_path, "b.mp3", album="Two")}
     with pytest.raises(ZipRejected, match="more than one album"):
         build(cfg, tmp_path, tagged)
-    folders = {"A/One/01 x.mp3": audio(tmp_path, "c.mp3"), "A/Two/01 y.mp3": audio(tmp_path, "d.mp3")}
-    with pytest.raises(ZipRejected, match="more than one album"):
-        build(cfg, tmp_path / "second", folders)
 
 
 def test_no_audio_rejected(cfg, tmp_path):

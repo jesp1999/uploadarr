@@ -7,6 +7,7 @@ from . import notify
 from .config import Config
 from .filing import (Classification, TrackEdit, allowed_types, FilingError, apply_plan, build_plan, existing_artists, existing_authors,
                      existing_shows, next_episode, show_exists, undo_filing, video_folders)
+from .usage import disk_usage, human
 from .media import QueueItem, UploadRejected, get_item, list_items, reject
 
 TYPES = [("show", "Show episode"), ("movie", "Movie"), ("video", "Video"), ("music", "Music"),
@@ -118,6 +119,7 @@ def register(app: Flask, cfg: Config) -> None:
     @app.get("/queue")
     def queue():
         return render_template("queue.html", items=list_items(db(), "queued"), types=TYPES,
+                               usage=disk_usage(db()), human=human,
                                allowed_types=allowed_types, field_context=field_context)
 
     @app.get("/item/<item_id>/fields")

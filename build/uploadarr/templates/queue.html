@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% block content %}
+{% include "_usage.html" %}
 <h1>{{ items|length }} waiting for review</h1>
 {% if not items %}<p>The queue is empty.</p>{% endif %}
 {% for item in items %}

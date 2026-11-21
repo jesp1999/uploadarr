@@ -93,8 +93,9 @@ links, encrypted entries or nested archives; no two entries with the same name (
 images (`.jpg .jpeg .png .webp`) are extracted; everything else is skipped and listed to the admin, and junk
 (`Thumbs.db`, `desktop.ini`, `.DS_Store`, `._*`, iTunes `.itl`/`.xml`, `__MACOSX`) is ignored. `.m4p` (iTunes DRM)
 is refused. Every track passes the same `ffprobe` and head/tail decode checks as a single file, the chosen cover
-must be a readable image, one bad file rejects the whole zip and names it, and a zip holding more than one album
-is refused. Extraction is our own code, never `unzip`.
+must be a readable image, one bad file rejects the whole zip and names it. A zip may hold one album or a whole artist folder
+(`Artist/Album/tracks`): each album folder becomes its own queue item, reviewed and filed separately. Two
+different albums mixed in the same folder are refused. Extraction is our own code, never `unzip`.
 
 **What cannot be checked:**
 - A malicious payload inside an audio container or image. `ffprobe` and `ffmpeg` do parse them, so a decoder bug
@@ -156,3 +157,9 @@ Needs `ffmpeg` and `ffprobe` on the path.
 ## Not yet built
 
 Bulk "file as a show", zips for anything but music, multi-album zips, and covers for MOBI and AZW3 books.
+
+
+## Disk usage widget
+
+The admin queue page starts with the space uploads really take on the server: queued items (zips counted after
+unpacking) plus what has been filed, per uploader. Space is measured in allocated blocks and hard links count once.

@@ -368,8 +368,27 @@ def _extract_embedded_art(track: Path, dest: Path) -> Path | None:
     return dest if dest.is_file() and dest.stat().st_size else None
 
 
-def build_album(cfg: Config, zip_path: Path, staging_dir: Path) -> tuple[AlbumInfo, Path | None, int, float]:
-    """Extract, validate and read one album. Returns (album, cover path, unpacked bytes, total seconds)."""
+@dataclass
+class BuiltAlbum:
+    info: AlbumInfo
+    thumb: Path | None  # inside the extracted tree, or a loose file in the staging directory
+    total: int
+    duration: float
+    files: list[str]  # audio and image paths (relative to the extracted tree) that belong to this album
+
+
+def _album_key(rel: str) -> tuple[str, ...]:
+    dirs = rel.split("/")[:-1]
+    if dirs and DISC_FOLDER.match(dirs[-1]):
+        dirs = dirs[:-1]
+    return tuple(dirs)
+
+
+def build_albums(cfg: Config, zip_path: Path, staging_dir: Path) -> tuple[list[BuiltAlbum], Path]:
+    """Extract and validate a zip holding one album, or an artist folder of albums.
+
+    Returns the albums (one per album folder) and the directory the zip was extracted into.
+    """
     from .validate import InvalidMedia, validate_file
     album_dir = staging_dir / "album"
     result = extract_zip(cfg, zip_path, album_dir)
@@ -391,23 +410,40 @@ def build_album(cfg: Config, zip_path: Path, staging_dir: Path) -> tuple[AlbumIn
             more = f" (and {len(failures) - MAX_FAILURES_LISTED} more)" if len(failures) > MAX_FAILURES_LISTED else ""
             raise ZipRejected(f"{len(failures)} file(s) in the zip failed the checks: "
                               + "; ".join(failures[:MAX_FAILURES_LISTED]) + more)
-        sizes = {rel: (album_dir / rel).stat().st_size for rel in audio}
-        info = read_album(probes, sizes, images, result.skipped)
-        thumb = None
-        if info.art:
-            thumb = album_dir / info.art
-            _check_image(thumb)
-        else:
-            first = next((rel for rel in audio if probes[rel].has_cover), None)
-            if first:
-                thumb = _extract_embedded_art(album_dir / first, staging_dir / "thumb.jpg")
-                info.embedded_art = thumb is not None
+        keys = sorted({_album_key(rel) for rel in audio})
+        groups = [(audio, images)] if len(keys) == 1 else [
+            ([r for r in audio if _album_key(r) == key],
+             [i for i in images if tuple(i.split("/")[:-1][:len(key)]) == key]) for key in keys]
         from .problems import check_album
-        info.problems = [p.to_json() for p in check_album(info, probes, thumb is not None)]
-        total = sum(sizes.values()) + sum((album_dir / i).stat().st_size for i in images)
-        duration = sum(p.duration or 0 for p in probes.values())
-        zip_path.unlink(missing_ok=True)
-        return info, thumb, total, duration
+        built = []
+        for n, (g_audio, g_images) in enumerate(groups):
+            sizes = {rel: (album_dir / rel).stat().st_size for rel in g_audio}
+            info = read_album({r: probes[r] for r in g_audio}, sizes, g_images, result.skipped if n == 0 else [])
+            thumb = None
+            if info.art:
+                thumb = album_dir / info.art
+                _check_image(thumb)
+            else:
+                first = next((rel for rel in g_audio if probes[rel].has_cover), None)
+                if first:
+                    thumb = _extract_embedded_art(album_dir / first, staging_dir / f"thumb-{n}.jpg")
+                    info.embedded_art = thumb is not None
+            info.problems = [p.to_json() for p in check_album(info, {r: probes[r] for r in g_audio}, thumb is not None)]
+            total = sum(sizes.values()) + sum((album_dir / i).stat().st_size for i in g_images)
+            built.append(BuiltAlbum(info, thumb, total, sum(probes[r].duration or 0 for r in g_audio),
+                                    g_audio + g_images))
+        return built, album_dir
     except BaseException:
         shutil.rmtree(album_dir, ignore_errors=True)
         raise
+
+
+def build_album(cfg: Config, zip_path: Path, staging_dir: Path) -> tuple[AlbumInfo, Path | None, int, float]:
+    """Extract, validate and read a zip that must hold exactly one album."""
+    built, album_dir = build_albums(cfg, zip_path, staging_dir)
+    if len(built) > 1:
+        shutil.rmtree(album_dir, ignore_errors=True)
+        raise ZipRejected("The zip holds more than one album.")
+    one = built[0]
+    zip_path.unlink(missing_ok=True)
+    return one.info, one.thumb, one.total, one.duration

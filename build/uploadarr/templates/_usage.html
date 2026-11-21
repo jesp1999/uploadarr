@@ -1,0 +1,5 @@
+<section class="card usage" aria-label="Disk space used by uploads">
+  <h3>Disk space used by uploads: {{ human(usage.total) }}</h3>
+  <p class="meta">Measured on the server (zips counted after unpacking). Waiting for review: {{ human(usage.queued) }} · filed into libraries: {{ human(usage.filed) }}.</p>
+  {% if usage.by_user %}<ul>{% for user, size in usage.by_user.items() %}<li>{{ user }}: {{ human(size) }}</li>{% endfor %}</ul>{% endif %}
+</section>

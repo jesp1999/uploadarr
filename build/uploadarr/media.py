@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import BinaryIO
 
-from .bundles import AlbumInfo, ZipRejected, build_album, quality_label
+from .bundles import AlbumInfo, ZipRejected, build_albums, quality_label
 from .config import Config
 from .covers import book_cover
 from .problems import Problem, check_file
@@ -128,6 +128,12 @@ def _make_thumb(path: Path, probe: Probe, directory: Path) -> Path | None:
 def ingest(cfg: Config, conn, uploader: str, filename: str, stream: BinaryIO,
            content_length: int | None, allow_zip: bool = False) -> QueueItem:
     """Stream, validate and queue one upload. Raises UploadRejected and leaves nothing behind."""
+    return ingest_many(cfg, conn, uploader, filename, stream, content_length, allow_zip)[0]
+
+
+def ingest_many(cfg: Config, conn, uploader: str, filename: str, stream: BinaryIO,
+                content_length: int | None, allow_zip: bool = False) -> list[QueueItem]:
+    """Like ingest, but an artist zip yields one queue item for each album in it."""
     if content_length is not None and content_length > cfg.max_upload_bytes:
         raise UploadRejected(f"The file is larger than the {cfg.max_upload_bytes} byte limit.", 413)
     try:
@@ -141,40 +147,67 @@ def ingest(cfg: Config, conn, uploader: str, filename: str, stream: BinaryIO,
     item_id = uuid.uuid4().hex
     directory = cfg.staging_dir / item_id
     directory.mkdir(parents=True)
+    made: list[Path] = [directory]
+    rows = []  # (item_id, original name, path, kind, size, duration, probe)
     try:
         size, sha256 = _stream_to(cfg, directory / ".partial", stream, content_length)
         final = directory / name
         (directory / ".partial").rename(final)
         if is_zip:
-            album, thumb, size, duration = build_album(cfg, final, directory)
-            kind, path = "album", directory / "album"
-            probe = {"container": "zip", "tags": {}, "has_cover": thumb is not None, "album": album.to_json(),
-                     "thumb": thumb.relative_to(directory).as_posix() if thumb else None,
-                     "problems": album.problems}
+            built, album_dir = build_albums(cfg, final, directory)
+            for n, one in enumerate(built):
+                gid = item_id if len(built) == 1 else uuid.uuid4().hex
+                gdir = cfg.staging_dir / f"{gid}.new"
+                made.append(gdir)
+                for rel in one.files:
+                    (gdir / "album" / rel).parent.mkdir(parents=True, exist_ok=True)
+                    (album_dir / rel).rename(gdir / "album" / rel)
+                thumb_rel = None
+                if one.thumb:
+                    if one.thumb.is_relative_to(album_dir):
+                        thumb_rel = "album/" + one.thumb.relative_to(album_dir).as_posix()
+                    else:
+                        one.thumb.rename(gdir / "thumb.jpg")
+                        thumb_rel = "thumb.jpg"
+                label = name if len(built) == 1 else f"{name} \u203a {one.info.album or 'album'}"
+                probe = {"container": "zip", "tags": {}, "has_cover": one.thumb is not None,
+                         "album": one.info.to_json(), "thumb": thumb_rel, "problems": one.info.problems}
+                rows.append((gid, gdir, label, "album", one.total, one.duration, probe))
         else:
             media = validate_file(final)
             thumb = _make_thumb(final, media, directory)
-            kind, path, duration = media.kind, final, media.duration
             probe = {"container": media.container, "tags": media.tags, "has_cover": media.has_cover,
                      "thumb": thumb.name if thumb else None, "codec": media.codec, "bit_rate": media.bit_rate,
                      "problems": [p.to_json() for p in _safe_problems(name, media, thumb is not None)]}
+            rows.append((item_id, directory, name, media.kind, size, media.duration, probe))
+        if is_zip:
+            # Everything is read and checked; now put each album where the queue expects it.
+            shutil.rmtree(directory, ignore_errors=True)
+            for r in rows:
+                r[1].rename(cfg.staging_dir / r[0])
+            rows = [(r[0], cfg.staging_dir / r[0], *r[2:]) for r in rows]
+            made = [r[1] for r in rows]
     except (InvalidMedia, ZipRejected) as exc:
-        shutil.rmtree(directory, ignore_errors=True)
+        for d in made:
+            shutil.rmtree(d, ignore_errors=True)
         _log_rejected(conn, uploader, filename, str(exc))
         raise UploadRejected(str(exc), getattr(exc, "status", 422)) from exc
     except BaseException as exc:
-        shutil.rmtree(directory, ignore_errors=True)
+        for d in made:
+            shutil.rmtree(d, ignore_errors=True)
         if isinstance(exc, UploadRejected):
             _log_rejected(conn, uploader, filename, str(exc))
         raise
     stamp = now_iso()
     with conn:
-        conn.execute(
-            "INSERT INTO uploads (item_id, uploader, original_name, path, kind, size, sha256, duration, probe,"
-            " state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)",
-            (item_id, uploader, filename, str(path), kind, size, sha256, duration, json.dumps(probe), stamp, stamp))
-        log_event(conn, item_id, "upload", {"user": uploader, "name": name, "size": size, "kind": kind})
-    return get_item(conn, item_id)
+        for gid, gdir, label, kind, total, duration, probe in rows:
+            path = gdir / "album" if kind == "album" else gdir / name
+            conn.execute(
+                "INSERT INTO uploads (item_id, uploader, original_name, path, kind, size, sha256, duration, probe,"
+                " state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)",
+                (gid, uploader, label, str(path), kind, total, sha256, duration, json.dumps(probe), stamp, stamp))
+            log_event(conn, gid, "upload", {"user": uploader, "name": name, "size": total, "kind": kind})
+    return [get_item(conn, r[0]) for r in rows]
 
 
 def _safe_problems(name: str, media: Probe, has_thumb: bool) -> list[Problem]:

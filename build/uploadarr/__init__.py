@@ -9,7 +9,7 @@ from . import notify
 from .auth import identify
 from .config import Config
 from .db import connect
-from .media import UploadRejected, ingest, list_for_user, list_items
+from .media import UploadRejected, ingest_many, list_for_user, list_items
 
 _write_lock = threading.Lock()
 PUBLIC_ENDPOINTS = ("healthz", "stats", "static")
@@ -106,13 +106,15 @@ def create_app(cfg: Config | None = None, start_background: bool = True) -> Flas
         if not name:
             return jsonify(ok=False, error="No filename was given."), 422
         try:
-            item = ingest(cfg, db(), g.identity.user, name, request.stream, request.content_length,
-                          allow_zip=g.identity.can_zip)
+            items = ingest_many(cfg, db(), g.identity.user, name, request.stream, request.content_length,
+                                allow_zip=g.identity.can_zip)
         except UploadRejected as exc:
             return jsonify(ok=False, error=str(exc)), exc.status
-        notify.spawn(notify.notify_upload, cfg, item)
-        problems = [{"severity": p.severity, "message": p.message} for p in item.problems]
-        return jsonify(ok=True, id=item.item_id, problems=problems), 201
+        for item in items:
+            notify.spawn(notify.notify_upload, cfg, item)
+        problems = [{"severity": p.severity, "message": (f"{item.suggestion.album}: " if len(items) > 1 else "") + p.message}
+                    for item in items for p in item.problems]
+        return jsonify(ok=True, id=items[0].item_id, albums=len(items), problems=problems), 201
 
     @app.get("/mine")
     def mine():
