@@ -39,6 +39,7 @@ class Config:
     discord_webhook_url: str = ""  # new-upload alerts and the stale-queue ping
     discord_added_webhook_url: str = ""  # "filed" alerts; never falls back to the other webhook
     queue_ping_days: int = 7
+    music_naming: str = "short"  # short: NN - Title.ext | lidarr: Artist - Album - NN - Title Quality.ext
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> "Config":
@@ -47,6 +48,9 @@ class Config:
         def path(key: str, folder: str) -> Path:
             return Path(env.get(key, f"{MEDIA}/{folder}"))
 
+        naming = env.get("MUSIC_NAMING", "short").strip().lower()
+        if naming not in ("short", "lidarr"):
+            raise ValueError(f"MUSIC_NAMING must be 'short' or 'lidarr', not {naming!r}")
         proxies = tuple(p.strip() for p in env.get("TRUSTED_PROXIES", "").split(",") if p.strip())
         return cls(
             staging_dir=path("STAGING_DIR", "Uploads_Staging"),
@@ -71,4 +75,5 @@ class Config:
             discord_webhook_url=env.get("DISCORD_WEBHOOK_URL", ""),
             discord_added_webhook_url=env.get("DISCORD_ADDED_WEBHOOK_URL", ""),
             queue_ping_days=int(env.get("QUEUE_PING_DAYS", "7")),
+            music_naming=naming,
         )

@@ -187,6 +187,7 @@ class AlbumInfo:
     embedded_art: bool = False
     skipped: list[str] = field(default_factory=list)
     medium: str = "CD"
+    problems: list[dict] = field(default_factory=list)  # set by build_album; see problems.py
 
     def to_json(self) -> dict:
         from dataclasses import asdict
@@ -401,6 +402,8 @@ def build_album(cfg: Config, zip_path: Path, staging_dir: Path) -> tuple[AlbumIn
             if first:
                 thumb = _extract_embedded_art(album_dir / first, staging_dir / "thumb.jpg")
                 info.embedded_art = thumb is not None
+        from .problems import check_album
+        info.problems = [p.to_json() for p in check_album(info, probes, thumb is not None)]
         total = sum(sizes.values()) + sum((album_dir / i).stat().st_size for i in images)
         duration = sum(p.duration or 0 for p in probes.values())
         zip_path.unlink(missing_ok=True)

@@ -171,11 +171,11 @@ def test_album_preview_then_file_then_undo(secured, tmp_path):
     client = create_app(secured).test_client()
     iid = put(client, TRUSTED, "Album.zip", album_zip(tmp_path))
     preview = client.post(f"/item/{iid}/preview", headers=ADMIN, data=album_form())
-    assert b"Artist - Album - 01 - One" in preview.data and list(secured.music_dir.iterdir()) == []
+    assert b"01 - One.mp3" in preview.data and b"Album (2020)" in preview.data and list(secured.music_dir.iterdir()) == []
     filed = client.post(f"/item/{iid}/file", headers=ADMIN, data=album_form())
     assert b"Filed 1 upload" in filed.data
     names = sorted(p.name for p in (secured.music_dir / "Artist" / "Album (2020)").iterdir())
-    assert len(names) == 2 and names[0].startswith("Artist - Album - 01 - One ")
+    assert names == ["01 - One.mp3", "02 - Two.mp3"]
     assert "Filed" in client.get("/mine", headers=TRUSTED).get_data(as_text=True)
     client.post(f"/filed/{iid}/undo", headers=ADMIN)
     assert list(secured.music_dir.iterdir()) == []

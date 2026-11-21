@@ -31,7 +31,7 @@
   </tbody>
 </table></div>
 {% if a.skipped %}<span class="hint">Not imported (only audio and images are): {{ a.skipped|join(", ") }}</span>{% endif %}
-<span class="hint">Tracks are copied with these tags written, named <code>Artist - Album - NN - Title Quality</code> in an
+<span class="hint">Tracks are copied with these tags written, named <code>{{ 'Artist - Album - NN - Title Quality' if ctx.naming == 'lidarr' else 'NN - Title' }}</code> in an
   <code>Album (Year)</code> folder. {% if a.embedded_art %}The cover comes from the tags.{% elif not a.art %}No cover was found.{% endif %}</span>
 {% elif ctx.kind == "show" %}
 <label>Episode title <input name="title" value="{{ ctx.title }}" required></label>

@@ -40,3 +40,10 @@ def test_zip_defaults_and_overrides():
     assert (cfg.trusted_group, cfg.max_zip_entries, cfg.max_zip_unpacked_bytes) == ("trusted", 500, 4 * 2**30)
     cfg = Config.from_env({"TRUSTED_GROUP": "uploaders", "MAX_ZIP_ENTRIES": "9", "MAX_ZIP_UNPACKED_BYTES": "1000"})
     assert (cfg.trusted_group, cfg.max_zip_entries, cfg.max_zip_unpacked_bytes) == ("uploaders", 9, 1000)
+
+
+def test_music_naming_setting():
+    assert Config.from_env({}).music_naming == "short"
+    assert Config.from_env({"MUSIC_NAMING": "Lidarr"}).music_naming == "lidarr"
+    with pytest.raises(ValueError, match="MUSIC_NAMING"):
+        Config.from_env({"MUSIC_NAMING": "weird"})

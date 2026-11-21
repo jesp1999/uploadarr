@@ -61,8 +61,12 @@ def notify_upload(cfg: Config, item: "QueueItem", post: Callable[[str, str], Non
     try:
         what = (f"album, {len(item.album.tracks)} tracks" if item.album else f"looks like {item.suggestion.type}")
         name = item.original_name if item.album else item.path.name
-        post(cfg.discord_webhook_url,
-             f"New upload from {item.uploader}: {name} ({item.size / 1048576:.1f} MB, {what}). Review it in the queue.")
+        text = f"New upload from {item.uploader}: {name} ({item.size / 1048576:.1f} MB, {what}). Review it in the queue."
+        if item.problems:
+            shown = "; ".join(p.message.rstrip(".") for p in item.problems[:3])
+            more = f" (and {len(item.problems) - 3} more)" if len(item.problems) > 3 else ""
+            text += f" {len(item.problems)} problem(s) found: {shown}{more}."
+        post(cfg.discord_webhook_url, text)
         return True
     except Exception:
         log.exception("Discord upload alert failed")

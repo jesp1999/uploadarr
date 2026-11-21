@@ -17,6 +17,23 @@
     return { li: li, status: status };
   }
 
+  // Problems never block an upload; they are what the uploader may want to fix before an admin files it.
+  function showProblems(r, problems) {
+    if (!problems.length) return;
+    var intro = document.createElement("div");
+    intro.textContent = "Accepted, but you may want to fix:";
+    var list = document.createElement("ul");
+    list.className = "problems";
+    problems.forEach(function (p) {
+      var li = document.createElement("li");
+      li.className = p.severity;
+      li.textContent = p.message;
+      list.appendChild(li);
+    });
+    r.li.appendChild(intro);
+    r.li.appendChild(list);
+  }
+
   function fail(r, prefix, reason) {
     r.status.textContent = prefix + ": " + reason;
     r.li.className = "error";
@@ -63,6 +80,7 @@
           try { body = JSON.parse(xhr.responseText); } catch (e) { /* not JSON: a proxy or login page answered */ }
           if (xhr.status === 201 && body.ok) {
             r.status.textContent = "accepted, waiting for review";
+            showProblems(r, body.problems || []);
           } else {
             fail(r, "refused", say.explainStatus(xhr.status, body));
           }

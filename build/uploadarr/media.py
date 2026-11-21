@@ -15,6 +15,7 @@ from typing import BinaryIO
 from .bundles import AlbumInfo, ZipRejected, build_album, quality_label
 from .config import Config
 from .covers import book_cover
+from .problems import Problem, check_file
 from .db import log_event, now_iso
 from .suggest import Suggestion, suggest
 from .validate import InvalidMedia, Probe, validate_file
@@ -51,6 +52,7 @@ class QueueItem:
     has_cover: bool = False
     album: AlbumInfo | None = None
     quality: str = ""
+    problems: list[Problem] = field(default_factory=list)
     extra: dict = field(default_factory=dict)
 
     @property
@@ -147,13 +149,15 @@ def ingest(cfg: Config, conn, uploader: str, filename: str, stream: BinaryIO,
             album, thumb, size, duration = build_album(cfg, final, directory)
             kind, path = "album", directory / "album"
             probe = {"container": "zip", "tags": {}, "has_cover": thumb is not None, "album": album.to_json(),
-                     "thumb": thumb.relative_to(directory).as_posix() if thumb else None}
+                     "thumb": thumb.relative_to(directory).as_posix() if thumb else None,
+                     "problems": album.problems}
         else:
             media = validate_file(final)
             thumb = _make_thumb(final, media, directory)
             kind, path, duration = media.kind, final, media.duration
             probe = {"container": media.container, "tags": media.tags, "has_cover": media.has_cover,
-                     "thumb": thumb.name if thumb else None, "codec": media.codec, "bit_rate": media.bit_rate}
+                     "thumb": thumb.name if thumb else None, "codec": media.codec, "bit_rate": media.bit_rate,
+                     "problems": [p.to_json() for p in _safe_problems(name, media, thumb is not None)]}
     except (InvalidMedia, ZipRejected) as exc:
         shutil.rmtree(directory, ignore_errors=True)
         _log_rejected(conn, uploader, filename, str(exc))
@@ -171,6 +175,14 @@ def ingest(cfg: Config, conn, uploader: str, filename: str, stream: BinaryIO,
             (item_id, uploader, filename, str(path), kind, size, sha256, duration, json.dumps(probe), stamp, stamp))
         log_event(conn, item_id, "upload", {"user": uploader, "name": name, "size": size, "kind": kind})
     return get_item(conn, item_id)
+
+
+def _safe_problems(name: str, media: Probe, has_thumb: bool) -> list[Problem]:
+    """The problems report is advice; a bug in it must never cost someone their upload."""
+    try:
+        return check_file(name, media, has_thumb)
+    except Exception:
+        return []
 
 
 def _log_rejected(conn, uploader: str, filename: str, reason: str) -> None:
@@ -197,6 +209,7 @@ def _build(row) -> QueueItem:
         thumb=thumb if thumb and thumb.exists() else None, tags=p.tags,
         suggestion=suggestion, state=row["state"], reason=row["reason"],
         created_at=row["created_at"], has_cover=p.has_cover, album=album,
+        problems=[Problem.from_json(d) for d in probe.get("problems", [])],
         quality=quality_label(path.suffix.lower(), probe.get("codec", ""), probe.get("bit_rate"))
         if row["kind"] == "audio" else "")
 

@@ -56,7 +56,8 @@ def register(app: Flask, cfg: Config) -> None:
 
     def field_context(item: QueueItem, kind: str) -> dict:
         if item.album:
-            return {"item": item, "kind": "album", "album": item.album, "artists": existing_artists(cfg)}
+            return {"item": item, "kind": "album", "album": item.album, "artists": existing_artists(cfg),
+                    "naming": cfg.music_naming}
         kind = kind if kind in allowed_types(item.kind) else item.suggestion.type
         s = item.suggestion
         ctx = {"item": item, "kind": kind, "title": s.title or item.path.stem, "year": s.year}

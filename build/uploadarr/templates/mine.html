@@ -8,7 +8,9 @@
   <tbody>
   {% for item in items %}
   <tr>
-    <td>{{ item.original_name }}{% if item.album %} <span class="tag">album, {{ item.album.tracks|length }} tracks</span>{% endif %}</td>
+    <td>{{ item.original_name }}{% if item.album %} <span class="tag">album, {{ item.album.tracks|length }} tracks</span>{% endif %}
+      {% if item.problems %}<ul class="problems" aria-label="Problems found at upload">
+        {% for p in item.problems %}<li class="{{ p.severity }}">{{ p.message }}</li>{% endfor %}</ul>{% endif %}</td>
     <td>{{ "%.1f"|format(item.size / 1048576) }} MB</td>
     <td>{{ item.created_at }}</td>
     <td>{% if item.state == "queued" %}Waiting for review

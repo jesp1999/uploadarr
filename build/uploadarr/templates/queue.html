@@ -9,6 +9,8 @@
   <div class="body">
     <h3>{{ item.original_name if item.album else item.path.name }}</h3>
     <p class="meta">{{ item.uploader }} · {{ item.created_at[:16]|replace("T", " ") }} · {{ "%.1f"|format(item.size / 1048576) }} MB{% if item.album %} · album, {{ item.album.tracks|length }} tracks{% endif %}{% if item.duration %} · {{ item.duration // 60 }}:{{ "%02d"|format(item.duration % 60) }}{% endif %}</p>
+    {% if item.problems %}<details open><summary>{{ item.problems|length }} problem{{ "" if item.problems|length == 1 else "s" }} found at upload</summary>
+      <ul class="problems">{% for p in item.problems %}<li class="{{ p.severity }}">{{ p.message }}</li>{% endfor %}</ul></details>{% endif %}
     {% if item.tags %}<details><summary>Tags found in the file</summary>
       <ul>{% for key, value in item.tags.items() %}<li><strong>{{ key }}</strong>: {{ value[:200] }}</li>{% endfor %}</ul></details>{% endif %}
     <form>

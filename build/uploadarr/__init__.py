@@ -111,7 +111,8 @@ def create_app(cfg: Config | None = None, start_background: bool = True) -> Flas
         except UploadRejected as exc:
             return jsonify(ok=False, error=str(exc)), exc.status
         notify.spawn(notify.notify_upload, cfg, item)
-        return jsonify(ok=True, id=item.item_id), 201
+        problems = [{"severity": p.severity, "message": p.message} for p in item.problems]
+        return jsonify(ok=True, id=item.item_id, problems=problems), 201
 
     @app.get("/mine")
     def mine():

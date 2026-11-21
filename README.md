@@ -27,14 +27,37 @@ All under `/media`, one mount. Filing hardlinks into the library, then removes t
 | Show | `Uploads_Shows/Show (Year)/Season 01/Show - S01E01 - Title.ext`, plus `tvshow.nfo`, `poster.jpg` |
 | Movie | `Uploads_Movies/Title (Year)/Title (Year).ext`, plus NFO and `poster.jpg` |
 | Video | `Uploads_Videos/<Folder>/Name/Name.ext`, plus NFO and `poster.jpg` |
-| Music | `Uploads_Music/Artist/Album (Year)/Artist - Album - [NN - ]Title Quality.ext` (your Lidarr naming), copied with the chosen tags written; an existing folder for the same album is reused whatever its year |
+| Music | `Uploads_Music/Artist/Album (Year)/[NN - ]Title.ext`, copied with the chosen tags written; an existing folder for the same album is reused whatever its year |
 | Audiobook | `Uploads_Audiobooks/Author/Title/Title.ext`, plus `metadata.json` and `cover.jpg` |
 | Book | `Uploads_Books/Author/Title/Title.ext`, plus `cover.jpg` when a cover could be extracted |
-| Album (zip) | `Uploads_Music/Artist/Album (Year)/Artist - Album - NN - Title Quality.ext`, multi-disc `.../Album (Year)/CD 01/...`, plus `cover.jpg` (your Lidarr naming) |
+| Album (zip) | `Uploads_Music/Artist/Album (Year)/NN - Title.ext`, multi-disc `.../Album (Year)/CD 01/NN - Title.ext`, plus `cover.jpg` |
+
+`MUSIC_NAMING=lidarr` switches music filenames to Lidarr's default style, `Artist - Album - NN - Title Quality.ext`
+(for example `Band - LP - 04 - Song MP3-320.mp3`). It is off by default because it repeats the artist and album that
+the folders already say, which leaves less room for the title in the 255-byte filename limit; long names are still
+shortened so a filing never fails on length.
 
 Add each `Uploads_*` folder as an extra folder in the matching Jellyfin, Audiobookshelf or Kavita library. Never
 add them to Sonarr, Radarr or Lidarr. NFOs carry only what the admin confirmed and end with `<lockdata>true</lockdata>`.
 Undo links the file back into staging, removes what the filing created, and returns the item to the queue.
+
+## Problems report
+
+Every accepted upload gets a list of problems, worked out once at upload time and stored with it. Nothing here
+blocks an upload. The uploader sees the list straight after sending, on the upload page and later under My uploads;
+the admin sees it on the review card and in the new-upload Discord alert. Warnings are probably worth fixing; notes are
+worth knowing.
+
+| Upload | What is checked |
+|---|---|
+| Music | missing title, artist or album tag; no track number or year; no embedded cover; garbled tag text (wrong encoding); placeholder title such as `Track 01`; invalid track or year; under 10 s; lossy under 112 kbps |
+| Audiobook (`.m4b`) | no title or author; no chapters; no cover; garbled tags |
+| Video | no audio track; no preview image; under 360 px high; under 5 s |
+| Book | no cover (EPUB, CBZ, PDF); no title or author (EPUB, PDF); a title left over from a tool (`Microsoft Word - doc1.docx`) or a placeholder; garbled text |
+| Album zip | missing album artist or title; no cover; tracks without numbers, numbered twice, or gaps in a disc's numbering; garbled or placeholder tags; skipped files; no year; mixed formats; tracks with no title tag; very short or low-bitrate tracks |
+
+The checks and their thresholds are in `build/uploadarr/problems.py`. A bug in a check is caught and ignored, so it
+can never cost anyone an upload.
 
 ## Covers and upload errors
 
@@ -99,6 +122,7 @@ Create `uploadarr.env` beside the Compose file with mode 640. Do not quote value
 | `TRUSTED_PROXIES` | none | CIDRs allowed to send identity headers, e.g. your reverse proxy's `/32` (required unless `AUTH_DISABLED=1`) |
 | `DRY_RUN` | `1` | `0` allows writes |
 | `MAX_UPLOAD_BYTES`, `MIN_FREE_BYTES` | 20 GiB, 100 GiB | Upload size cap and free-space floor |
+| `MUSIC_NAMING` | `short` | `short` is `NN - Title`; `lidarr` is `Artist - Album - NN - Title Quality` |
 | `DISCORD_WEBHOOK_URL` | empty | New-upload alert and the stale-queue ping. Empty turns both off |
 | `DISCORD_ADDED_WEBHOOK_URL` | empty | Seerr-style alert when an upload is filed. Use a different webhook; it never falls back to the one above |
 | `QUEUE_PING_DAYS` | `7` | Age that triggers the stale-queue ping, sent at most once every 24 hours |

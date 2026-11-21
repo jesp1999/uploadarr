@@ -8,6 +8,7 @@ import pytest
 
 from conftest import make_audio
 from uploadarr import filing
+from uploadarr.config import Config
 from uploadarr.filing import Classification, FilingError, TrackEdit, apply_plan, build_plan, undo_filing
 from uploadarr.media import get_item, ingest
 
@@ -52,14 +53,33 @@ def tree(root: Path):
     return sorted(p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file())
 
 
-def test_single_disc_lidarr_layout(cfg, conn, tmp_path):
+def test_single_disc_short_layout_is_the_default(cfg, conn, tmp_path):
     item = queued_album(cfg, conn, tmp_path)
     file_album(cfg, conn, item)
+    assert tree(cfg.music_dir) == ["Artist/Album (2020)/01 - One.mp3", "Artist/Album (2020)/02 - Two.mp3",
+                                   "Artist/Album (2020)/cover.jpg"]
+
+
+def test_lidarr_naming_is_available_as_a_setting(cfg, conn, tmp_path):
+    lidarr = Config(**{**cfg.__dict__, "music_naming": "lidarr"})
+    item = queued_album(lidarr, conn, tmp_path)
+    file_album(lidarr, conn, item)
     q = [t.quality for t in item.album.tracks]
-    assert tree(cfg.music_dir) == sorted([
+    assert tree(lidarr.music_dir) == sorted([
         f"Artist/Album (2020)/Artist - Album - 01 - One {q[0]}.mp3",
         f"Artist/Album (2020)/Artist - Album - 02 - Two {q[1]}.mp3", "Artist/Album (2020)/cover.jpg"])
     assert q[0].startswith("MP3-")
+
+
+def test_short_names_leave_room_for_long_titles(cfg, conn, tmp_path):
+    item = queued_album(cfg, conn, tmp_path)
+    long_title = "A very long song title " * 12
+    edits = [TrackEdit(item.album.tracks[0].rel, None, 1, long_title), TrackEdit(item.album.tracks[1].rel, None, 2, "Two")]
+    file_album(cfg, conn, item, tracks=edits, artist="B" * 140, album="A" * 140)
+    names = [p.name for p in cfg.music_dir.rglob("*.mp3")]
+    assert all(len(n.encode()) <= 255 for n in names)
+    long_one = next(n for n in names if n.startswith("01 - "))
+    assert long_one.startswith("01 - A very long song title") and "BBBB" not in long_one and "AAAA" not in long_one
 
 
 def test_filed_album_is_marked_filed_and_staging_removed(cfg, conn, tmp_path):
@@ -72,10 +92,8 @@ def test_filed_album_is_marked_filed_and_staging_removed(cfg, conn, tmp_path):
 def test_two_discs_get_medium_folders(cfg, conn, tmp_path):
     item = queued_album(cfg, conn, tmp_path, "discs")
     file_album(cfg, conn, item)
-    names = tree(cfg.music_dir)
-    assert any(n.startswith("Artist/Album (2020)/CD 01/Artist - Album - 01 - A ") for n in names)
-    assert any(n.startswith("Artist/Album (2020)/CD 02/Artist - Album - 01 - B ") for n in names)
-    assert "Artist/Album (2020)/cover.jpg" in names
+    assert tree(cfg.music_dir) == ["Artist/Album (2020)/CD 01/01 - A.mp3", "Artist/Album (2020)/CD 02/01 - B.mp3",
+                                   "Artist/Album (2020)/cover.jpg"]
 
 
 def test_medium_format_can_be_overridden(cfg, conn, tmp_path):

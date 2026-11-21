@@ -39,6 +39,10 @@ class Probe:
     has_cover: bool = False
     codec: str = ""
     bit_rate: int | None = None  # audio stream bits per second
+    width: int | None = None  # first real video stream
+    height: int | None = None
+    has_audio: bool = False
+    chapters: int = 0
 
 
 def _allowed_list() -> str:
@@ -70,7 +74,7 @@ def _run(cmd: list[str], timeout: int) -> subprocess.CompletedProcess:
 
 def _validate_av(path: Path, ext: str) -> Probe:
     bad = InvalidMedia("This is not a valid media file (it could not be read as audio or video).")
-    done = _run(["ffprobe", "-v", "error", "-show_format", "-show_streams", "-of", "json", str(path)],
+    done = _run(["ffprobe", "-v", "error", "-show_format", "-show_streams", "-show_chapters", "-of", "json", str(path)],
                 FFPROBE_TIMEOUT)
     if done.returncode != 0:
         raise bad
@@ -104,7 +108,9 @@ def _validate_av(path: Path, ext: str) -> Probe:
         if decoded.returncode != 0 or decoded.stderr.strip():
             detail = (decoded.stderr.strip().splitlines() or ["decode failed"])[-1]
             raise InvalidMedia(f"The {label} of the file cannot be decoded; it may be damaged ({detail}).")
-    tags = {str(k).lower(): str(v) for k, v in (fmt.get("tags") or {}).items()}
+    tags: dict[str, str] = {}
+    for source in ((audio[0].get("tags") or {}) if audio else {}, fmt.get("tags") or {}):
+        tags.update({str(k).lower(): str(v) for k, v in source.items()})  # Opus and Ogg keep tags on the stream
     first = (audio or video)[0]
     try:
         bit_rate = int(first.get("bit_rate") or fmt.get("bit_rate"))
@@ -112,7 +118,9 @@ def _validate_av(path: Path, ext: str) -> Probe:
         bit_rate = None
     return Probe(kind="video" if video else "audio", container=fmt.get("format_name", ""),
                  duration=duration, tags=tags, has_cover=bool(cover),
-                 codec=(audio[0].get("codec_name") if audio else "") or "", bit_rate=bit_rate)
+                 codec=(audio[0].get("codec_name") if audio else "") or "", bit_rate=bit_rate,
+                 width=video[0].get("width") if video else None, height=video[0].get("height") if video else None,
+                 has_audio=bool(audio), chapters=len(info.get("chapters") or []))
 
 
 def _validate_book(path: Path, ext: str) -> Probe:

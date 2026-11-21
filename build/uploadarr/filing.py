@@ -431,9 +431,9 @@ def _album_folder(artist_dir: Path, album_name: str, year: int | None) -> Path:
     return matches[0] if len(matches) == 1 else exact
 
 
-def _plan_music(entry: Entry) -> None:
-    """A single music file, in the Lidarr naming the library uses:
-    <Artist>/<Album> (<Year>)/<Artist> - <Album> - [NN - ]<Title> <Quality>.ext, tagged with the chosen fields.
+def _plan_music(entry: Entry, naming: str = "short") -> None:
+    """A single music file: <Artist>/<Album> (<Year>)/[NN - ]<Title>.ext, or the Lidarr filename when
+    MUSIC_NAMING=lidarr, tagged with the chosen fields.
     """
     item, cls = entry.item, entry.cls
     artist, album = (cls.artist or "").strip(), (cls.album or "").strip()
@@ -451,7 +451,7 @@ def _plan_music(entry: Entry) -> None:
     artist_name, album_name = safe_name(artist), safe_name(album)
     folder = _album_folder(_reuse_dir(entry.root, artist_name), album_name, year)
     name = _track_filename(artist_name, album_name, f"{cls.track:02d} - " if cls.track else "",
-                           safe_name(cls.title), f" {item.quality}" if item.quality else "")
+                           safe_name(cls.title), f" {item.quality}" if item.quality else "", naming)
     entry.dest = folder / f"{name}{item.ext}"
     entry.ops = [Op("retag", entry.dest, "audio", src=item.path, tags={
         "title": cls.title, "artist": artist, "album_artist": artist, "album": album,
@@ -469,20 +469,24 @@ def _clip_bytes(text: str, limit: int) -> str:
     return text.encode()[:limit].decode("utf-8", "ignore").rstrip(". ")
 
 
-def _track_filename(artist: str, album: str, number: str, title: str, tail: str) -> str:
-    """'<Artist> - <Album> - [NN - ]<Title><tail>' within the filename limit.
+def _track_filename(artist: str, album: str, number: str, title: str, tail: str, naming: str = "short") -> str:
+    """The track's filename without its extension.
 
-    The folders keep the full artist and album; here a very long pair is shortened first, then the title.
+    short:  '[NN - ]<Title>', because the folders already say the artist and album.
+    lidarr: '<Artist> - <Album> - [NN - ]<Title> <Quality>', your Lidarr format, within the filename limit; a very
+            long artist and album pair is shortened first, then the title.
     """
+    if naming != "lidarr":
+        return _fit_filename(number, title, "")
     prefix = f"{artist} - {album} - {number}"
     if len((prefix + tail).encode()) > MAX_FILENAME_BYTES - 40:
         prefix = f"{_clip_bytes(artist, 50)} - {_clip_bytes(album, 50)} - {number}"
     return _fit_filename(prefix, title, tail)
 
 
-def _plan_album(entry: Entry) -> None:
-    """Album bundle, in the Lidarr naming the library already uses:
-    <Artist>/<Album> (<Year>)/[<Medium> NN/]<Artist> - <Album> - NN - <Title> <Quality>.ext, plus cover.<ext>.
+def _plan_album(entry: Entry, naming: str = "short") -> None:
+    """Album bundle: <Artist>/<Album> (<Year>)/[<Medium> NN/]NN - <Title>.ext plus cover.<ext>; with
+    MUSIC_NAMING=lidarr the filename is <Artist> - <Album> - NN - <Title> <Quality> instead.
     """
     item, cls = entry.item, entry.cls
     artist, album = (cls.artist or "").strip(), (cls.album or "").strip()
@@ -528,7 +532,7 @@ def _plan_album(entry: Entry) -> None:
         quality = known[edit.rel].quality
         directory = folder / f"{medium} {disc:02d}" if multi else folder
         name = _track_filename(artist_name, album_name, f"{edit.track:02d} - ", safe_name(edit.title),
-                               f" {quality}" if quality else "")
+                               f" {quality}" if quality else "", naming)
         entry.ops.append(Op("retag", directory / f"{name}{ext}", "audio", src=item.path / edit.rel, tags={
             "title": edit.title, "artist": edit.artist or artist, "album_artist": artist, "album": album,
             "track": edit.track, "disc": disc if multi else None, "date": cls.year}))
@@ -609,7 +613,7 @@ def build_plan(cfg: Config, conn: sqlite3.Connection, pairs: list[tuple[QueueIte
                 cls.year = year
                 _plan_single_folder(entry, f"{safe_name(cls.title)} ({year})")
             elif cls.type == "music":
-                _plan_album(entry) if item.kind == "album" else _plan_music(entry)
+                (_plan_album if item.kind == "album" else _plan_music)(entry, cfg.music_naming)
             elif cls.type in ("book", "audiobook"):
                 _plan_author_title(entry, cls.type == "audiobook")
             else:
