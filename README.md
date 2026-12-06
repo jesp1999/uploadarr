@@ -163,3 +163,7 @@ Bulk "file as a show", zips for anything but music, multi-album zips, and covers
 
 The admin queue page starts with the space uploads really take on the server: queued items (zips counted after
 unpacking) plus what has been filed, per uploader. Space is measured in allocated blocks and hard links count once.
+
+## Previewing media
+
+Each queue card has a player for video, audio and every album track (admins only, served from staging with Range support so seeking works). The browser plays the file itself, so formats it cannot decode (for example some `.wma`, `.mkv` or `.avi` files) show an error even though the file is valid.

@@ -145,6 +145,25 @@ def register(app: Flask, cfg: Config) -> None:
             abort(404)
         return send_file(item.thumb, max_age=3600)
 
+    @app.get("/item/<item_id>/stream")
+    @app.get("/item/<item_id>/stream/<int:track>")
+    def stream(item_id: str, track: int | None = None):
+        """Serve a queued file to the browser's own player. send_file answers Range requests, so seeking works."""
+        item = queued_item(item_id)
+        if item.album:
+            if track is None or not 0 <= track < len(item.album.tracks):
+                abort(404)
+            path = item.path / item.album.tracks[track].rel
+        elif item.kind in ("video", "audio") and track is None:
+            path = item.path
+        else:
+            abort(404)
+        if not path.is_file():
+            abort(404)
+        response = send_file(path, conditional=True, max_age=0)
+        response.headers["Cache-Control"] = "private, no-store"
+        return response
+
     @app.post("/item/<item_id>/preview")
     def preview(item_id: str):
         return run_plan(queued_item(item_id), False)
@@ -202,7 +221,7 @@ def register(app: Flask, cfg: Config) -> None:
         return render_template("filed.html", rows=filed_rows(), error=error, kept=kept)
 
 
-ADMIN_ENDPOINTS = {"queue", "fields", "episode_field", "thumb", "preview", "file_item", "reject_item",
+ADMIN_ENDPOINTS = {"queue", "fields", "episode_field", "thumb", "stream", "preview", "file_item", "reject_item",
                    "filed", "undo"}
 
 

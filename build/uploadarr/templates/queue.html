@@ -12,6 +12,13 @@
     <p class="meta">{{ item.uploader }} · {{ item.created_at[:16]|replace("T", " ") }} · {{ "%.1f"|format(item.size / 1048576) }} MB{% if item.album %} · album, {{ item.album.tracks|length }} tracks{% endif %}{% if item.duration %} · {{ item.duration // 60 }}:{{ "%02d"|format(item.duration % 60) }}{% endif %}</p>
     {% if item.problems %}<details open><summary>{{ item.problems|length }} problem{{ "" if item.problems|length == 1 else "s" }} found at upload</summary>
       <ul class="problems">{% for p in item.problems %}<li class="{{ p.severity }}">{{ p.message }}</li>{% endfor %}</ul></details>{% endif %}
+    {% if item.album %}<details class="player"><summary>Listen to the tracks</summary>
+      <ol>{% for t in item.album.tracks %}<li><span>{{ t.title or t.rel.rsplit("/", 1)[-1] }}</span>
+        <audio controls preload="none" src="{{ url_for('stream', item_id=item.item_id, track=loop.index0) }}"></audio></li>{% endfor %}</ol></details>
+    {% elif item.kind == "video" %}<details class="player"><summary>Play the video</summary>
+      <video controls preload="none" playsinline{% if item.thumb %} poster="{{ url_for('thumb', item_id=item.item_id) }}"{% endif %} src="{{ url_for('stream', item_id=item.item_id) }}"></video></details>
+    {% elif item.kind == "audio" %}<details class="player"><summary>Listen</summary>
+      <audio controls preload="none" src="{{ url_for('stream', item_id=item.item_id) }}"></audio></details>{% endif %}
     {% if item.tags %}<details><summary>Tags found in the file</summary>
       <ul>{% for key, value in item.tags.items() %}<li><strong>{{ key }}</strong>: {{ value[:200] }}</li>{% endfor %}</ul></details>{% endif %}
     <form>
